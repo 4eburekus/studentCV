@@ -15,13 +15,19 @@ import { DisciplinesPage } from './features/admin/DisciplinesPage';
 import { AdminStudentsPage } from './features/admin/AdminStudentsPage';
 import { AdminSchedulePage } from './features/admin/AdminSchedulePage';
 
+import { NotificationBell } from './components/ui/NotificationBell';
+import { ToastContainer } from './components/ui/ToastContainer';
+
 import './App.css';
 
 const Nav = () => (
-  <nav className="bg-blue-900 text-white px-6 py-3 flex gap-6">
-    <Link to="/schedule" className="hover:underline">Расписание</Link>
-    <Link to="/students" className="hover:underline">Студенты</Link>
-    <Link to="/admin/teachers" className="hover:underline">Админка</Link>
+  <nav className="bg-blue-900 text-white px-6 py-3 flex justify-between items-center">
+    <div className="flex gap-6">
+      <Link to="/schedule" className="hover:underline">Расписание</Link>
+      <Link to="/students" className="hover:underline">Студенты</Link>
+      <Link to="/admin/teachers" className="hover:underline">Админка</Link>
+    </div>
+    <NotificationBell />
   </nav>
 );
 
@@ -53,6 +59,7 @@ export default function App() {
           <Route path="students" element={<AdminStudentsPage />} />
         </Route>
       </Routes>
+      <ToastContainer /> {/* Тосты будут появляться поверх всего */}
     </BrowserRouter>
   );
 }
