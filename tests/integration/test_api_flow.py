@@ -689,6 +689,29 @@ def test_event_unknown_lesson_404(client: httpx.Client) -> None:
     assert r.status_code == 404, r.text
 
 
+def test_event_unknown_student_404(client: httpx.Client) -> None:
+    """Неизвестный student_id - 404, а не 500.
+
+    Парный к тесту выше, и до его появления ветки не существовало: сервис
+    бросает StudentNotFound из get_student(), а эндпоинт ловил только
+    LessonNotFound - значит случай уходил как необработанное исключение.
+    Для CV-процесса это самый частый отказ (порог подобран свободно, и на
+    кадр пришёл человек не из списка), а 500 отправил бы отлаживать не туда.
+    """
+    lesson = make_lesson_group(client)
+
+    r = client.post(
+        "/api/v1/attendance/events",
+        json={
+            "lesson_id": lesson["id"],
+            "student_id": 10**9,
+            "captured_at": captured_for(lesson, 5),
+            "frame_object_key": make_frame_key(lesson["id"]),
+        },
+    )
+    assert r.status_code == 404, r.text
+
+
 def test_event_bad_group_rejected_before_write(client: httpx.Client) -> None:
     """Кривая группа отсекается на вводе, а не на записи журнала."""
     r = client.post(

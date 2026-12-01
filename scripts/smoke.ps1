@@ -400,6 +400,76 @@ where d.name = 'Smoke Discipline'
 limit 1;
 "@ 'uq_lessons_discipline_group_date_start'
 
+# --- 10. unrecognised frames (0005) -------------------------------------------
+# A separate table, because attendance_records cannot hold it: student_id is
+# NOT NULL there, and inventing a student for "not recognised" is exactly the
+# falsification the charter forbids. These checks guard the accuracy metric:
+# without a stored denominator, "95%" cannot be verified at all.
+
+# A real lesson is needed for the FK; reuse the absent-group lesson (+120).
+Assert-SqlOk "accept an unrecognised detection" @"
+delete from unknown_detections ud
+  using lessons l where ud.lesson_id = l.id and l.group_number = '$absentGroup';
+
+insert into unknown_detections (lesson_id, captured_at, frame_object_key, reason, confidence)
+select l.id, (current_date + 120) + time '09:15',
+       'frames/' || l.id || '/' || gen_random_uuid() || '.jpg',
+       'no_match', 0.31
+from lessons l where l.group_number = '$absentGroup' and l.lesson_date = current_date + 120;
+"@
+
+Assert-SqlFails "reject a reason outside the known list" @"
+delete from unknown_detections ud
+  using lessons l where ud.lesson_id = l.id and l.group_number = '$absentGroup';
+
+insert into unknown_detections (lesson_id, captured_at, frame_object_key, reason, confidence)
+select l.id, (current_date + 120) + time '09:16',
+       'frames/' || l.id || '/' || gen_random_uuid() || '.jpg',
+       'camera_offline', null
+from lessons l where l.group_number = '$absentGroup' and l.lesson_date = current_date + 120;
+"@ 'ck_unknown_detections_reason_known'
+
+Assert-SqlFails "reject a frame key outside frames/<lesson>/<uuid4>.jpg" @"
+delete from unknown_detections ud
+  using lessons l where ud.lesson_id = l.id and l.group_number = '$absentGroup';
+
+insert into unknown_detections (lesson_id, captured_at, frame_object_key, reason, confidence)
+select l.id, (current_date + 120) + time '09:17', 'frames/not-a-uuid.jpg', 'no_match', null
+from lessons l where l.group_number = '$absentGroup' and l.lesson_date = current_date + 120;
+"@ 'ck_unknown_detections_frame_key_format'
+
+# Confidence outside 0..1 is not a cosine, so a threshold cannot be tuned on it.
+Assert-SqlFails "reject a confidence outside 0..1" @"
+delete from unknown_detections ud
+  using lessons l where ud.lesson_id = l.id and l.group_number = '$absentGroup';
+
+insert into unknown_detections (lesson_id, captured_at, frame_object_key, reason, confidence)
+select l.id, (current_date + 120) + time '09:18',
+       'frames/' || l.id || '/' || gen_random_uuid() || '.jpg',
+       'below_threshold', 1.4
+from lessons l where l.group_number = '$absentGroup' and l.lesson_date = current_date + 120;
+"@ 'ck_unknown_detections_confidence_normalized'
+
+# Retrying the same frame after a network failure must not double the
+# denominator of the accuracy metric.
+Assert-SqlFails "reject the same frame twice for one lesson" @"
+delete from unknown_detections ud
+  using lessons l where ud.lesson_id = l.id and l.group_number = '$absentGroup';
+
+-- Ключ обязан быть валидным по формату: иначе обе вставки отвергаются
+-- ck_unknown_detections_frame_key_format, и проверка «повтор не создаёт дубль»
+-- проходила бы по неверной причине. uuid фиксирован, чтобы вставки совпадали.
+insert into unknown_detections (lesson_id, captured_at, frame_object_key, reason, confidence)
+select l.id, (current_date + 120) + time '09:19',
+       'frames/' || l.id || '/00000000-0000-0000-0000-000000000001.jpg', 'no_match', null
+from lessons l where l.group_number = '$absentGroup' and l.lesson_date = current_date + 120;
+
+insert into unknown_detections (lesson_id, captured_at, frame_object_key, reason, confidence)
+select l.id, (current_date + 120) + time '09:20',
+       'frames/' || l.id || '/00000000-0000-0000-0000-000000000001.jpg', 'no_match', null
+from lessons l where l.group_number = '$absentGroup' and l.lesson_date = current_date + 120;
+"@ 'uq_unknown_detections_lesson_frame'
+
 Write-Host ""
 if ($script:Failures -eq 0) {
     Write-Host "ALL SMOKE TESTS PASSED"

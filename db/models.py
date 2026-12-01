@@ -16,6 +16,7 @@ from sqlalchemy import (
     ForeignKey,
     Index,
     Integer,
+    Numeric,
     String,
     Time,
     UniqueConstraint,
@@ -25,7 +26,7 @@ from sqlalchemy import (
 from sqlalchemy.orm import Mapped, mapped_column, relationship
 
 from db.base import Base
-from db.enums import AttendanceStatus
+from db.enums import AttendanceStatus, DetectionReason
 
 # Формат номера группы: 99-АААаа-99 (например, 01-ФИИтт-01).
 # Зафиксирован по решению от 08.11.2026: 3-4 заглавных, 0-3 строчных,
@@ -343,3 +344,68 @@ class AttendanceRecord(Base, TimestampMixin):
 
     student: Mapped["Student"] = relationship(back_populates="attendance_records")
     lesson: Mapped["Lesson"] = relationship(back_populates="attendance_records")
+
+
+class UnknownDetection(Base, TimestampMixin):
+    """Кадр с лицом, который не удалось опознан.
+
+    Нужен отдельной таблицей, потому что AC к требованию №2 требует
+    «кадр помечается как нераспознанный», а в attendance_records такой строки
+    не существует: student_id там NOT NULL, и придумывать студента нельзя.
+    Без этой таблицы знаменатель для метрики точности взять неоткуда -
+    нераспознанные проходы просто исчезают, и «95%» превращается в unverifiable.
+
+    Идемпотентность повторной доставки обеспечена UNIQUE (lesson_id,
+    frame_object_key): uuid4 в ключе кадра уникален сам по себе, поэтому ретрай
+    после сетевого сбоя упирается в конфликт и не создаёт второй записи. Дубли
+    исказили бы и метрику, и хранилище.
+
+    Связь с Lesson здесь сознательно НЕ объявлена relationship'ом:
+    Lesson.attendance_records живёт на lazy="selectin", и вторая такая связь
+    заставила бы каждый GET /lessons тянуть ещё и детекции. Каскад удаления
+    пары обеспечивает FK с ON DELETE CASCADE в миграции, его достаточно.
+    """
+
+    __tablename__ = "unknown_detections"
+    __table_args__ = (
+        # Формат ключа - та же константа, что у записей журнала: кадр обязан
+        # лежать в frames/<lesson_id>/<uuid4>.jpg.
+        CheckConstraint(
+            f"frame_object_key ~ '{FRAME_KEY_REGEX}'",
+            name="frame_key_format",
+        ),
+        # Список причин берётся из enum единственным способом - через values(),
+        # чтобы эндпоинт, схема и БД не разошлись при добавлении новой причины.
+        CheckConstraint(
+            "reason IN (" + ", ".join(f"'{v}'" for v in DetectionReason.values()) + ")",
+            name="reason_known",
+        ),
+        # Близость нормирована на 0..1: значение вне диапазона означает, что
+        # CV-процесс прислал не косинус, а что-то другое, и порог по нему
+        # подобран быть не может.
+        CheckConstraint(
+            "confidence IS NULL OR (confidence >= 0 AND confidence <= 1)",
+            name="confidence_normalized",
+        ),
+        UniqueConstraint(
+            "lesson_id", "frame_object_key", name="uq_unknown_detections_lesson_frame"
+        ),
+        Index("ix_unknown_detections_lesson_time", "lesson_id", "captured_at"),
+    )
+
+    id: Mapped[int] = mapped_column(Integer, primary_key=True)
+    lesson_id: Mapped[int] = mapped_column(
+        ForeignKey("lessons.id", ondelete="CASCADE"),
+        nullable=False,
+    )
+    captured_at: Mapped[datetime] = mapped_column(
+        DateTime(timezone=True),
+        nullable=False,
+    )
+    # NOT NULL в отличие от attendance_records: здесь кадр - единственное,
+    # что доказывает сам факт детекции. Без него запись ничего не проверяет.
+    frame_object_key: Mapped[str] = mapped_column(String(512), nullable=False)
+    reason: Mapped[str] = mapped_column(String(24), nullable=False)
+    # Близость лучшего кандидата к эталону (или 0, если кандидатов не было).
+    # Nullable: low_quality/multiple_faces могут приходить без оценки.
+    confidence: Mapped[float | None] = mapped_column(Numeric(4, 3), nullable=True)
