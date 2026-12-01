@@ -11,11 +11,12 @@ POST /attendance/events - «передача в систему» из форму
 from fastapi import APIRouter, Depends, HTTPException, Query, Response, status
 from sqlalchemy.ext.asyncio import AsyncSession
 
-from app.dependencies import get_session
+from app.dependencies import Pagination, get_session, pagination_params
 from app.api.openapi import R404, R409, R422, R503, merge, ok
 from app.schemas import attendance as schemas
 from app.services import attendance as attendance_service
 from app.services import storage
+from db.enums import DetectionReason
 
 router = APIRouter()
 
@@ -58,6 +59,13 @@ async def register_event(
             frame_object_key=payload.frame_object_key,
         )
     except attendance_service.LessonNotFound as exc:
+        raise HTTPException(status.HTTP_404_NOT_FOUND, str(exc)) from exc
+    except attendance_service.StudentNotFound as exc:
+        # Неизвестный student_id. До этой строки он уходил как 500: сервис
+        # бросает StudentNotFound из get_student(), а тут его не ловили. Для
+        # CV-процесса это самый частый случай ошибки сопоставления (порог
+        # подобран слишком свободно, и на кадр пришёл человек не из списка),
+        # и 500 отправил бы его отлаживать не туда.
         raise HTTPException(status.HTTP_404_NOT_FOUND, str(exc)) from exc
     except attendance_service.InactiveStudent as exc:
         raise HTTPException(status.HTTP_409_CONFLICT, str(exc)) from exc
@@ -263,3 +271,94 @@ async def update_attendance_record(
         delay_minutes=delay,
         edited_at=edited_at,
     )
+
+
+# --- нераспознанные кадры -------------------------------------------------------
+#
+# Второй вход для CV-процесса, рядом с POST /events. Нужен потому, что AC к
+# требованию №2 требует помечать кадр как нераспознанный, а в журнале
+# посещаемости такой строки быть не может: attendance_records.student_id
+# NOT NULL, и придумывать человека нельзя. Без этого входа знаменатель метрики
+# точности не сохраняется, и «95%» невозможно ни подтвердить, ни опровергнуть.
+
+
+@router.post(
+    "/unknown-events",
+    response_model=schemas.UnknownEventResult,
+    status_code=status.HTTP_201_CREATED,
+    responses=merge(R404, R422, R503),
+)
+async def register_unknown_event(
+    payload: schemas.UnknownDetectionCreate,
+    response: Response,
+    session: AsyncSession = Depends(get_session),
+) -> schemas.UnknownEventResult:
+    """Принять кадр с лицом, который не удалось опознан.
+
+    Проверки кадра совпадают с событием распознавания (формат, затем
+    существование объекта) намеренно: одна и та же поломка CV-процесса не
+    должна на одном входе давать 422, а на другом - 503.
+
+    Повторная доставка того же кадра не создаёт дубль и возвращает 200 с
+    created=false. Удвоение знаменателя исказило бы метрику точности сильнее,
+    чем потеря одного события.
+    """
+    try:
+        detection_id, created = await attendance_service.register_unknown(
+            session,
+            lesson_id=payload.lesson_id,
+            captured_at=payload.captured_at,
+            frame_object_key=payload.frame_object_key,
+            reason=payload.reason.value,
+            confidence=payload.confidence,
+        )
+    except attendance_service.LessonNotFound as exc:
+        raise HTTPException(status.HTTP_404_NOT_FOUND, str(exc)) from exc
+    except (
+        attendance_service.InvalidFrameKey,
+        attendance_service.FrameMissing,
+    ) as exc:
+        raise HTTPException(status.HTTP_422_UNPROCESSABLE_ENTITY, str(exc)) from exc
+    except storage.StorageError as exc:
+        raise HTTPException(status.HTTP_503_SERVICE_UNAVAILABLE, str(exc)) from exc
+
+    # 201 только когда строка реально добавлена; повтор - 200. Статус ставим
+    # через параметр response: status_code в декораторе фиксирован, а здесь он
+    # зависит от того, была ли запись новой.
+    if not created:
+        response.status_code = status.HTTP_200_OK
+
+    return schemas.UnknownEventResult(
+        id=detection_id, lesson_id=payload.lesson_id, created=created
+    )
+
+
+@router.get("/unknown-events", response_model=schemas.UnknownDetectionList)
+async def list_unknown_events(
+    lesson_id: int | None = Query(None, ge=1),
+    reason: DetectionReason | None = Query(None),
+    page: Pagination = Depends(pagination_params),
+    session: AsyncSession = Depends(get_session),
+) -> schemas.UnknownDetectionList:
+    """Журнал пропусков: какие кадры не опознаны и почему."""
+    items, total = await attendance_service.list_unknown(
+        session,
+        lesson_id=lesson_id,
+        reason=reason.value if reason else None,
+        offset=page.offset,
+        limit=page.limit,
+    )
+    return schemas.UnknownDetectionList(items=items, total=total)
+
+
+@router.get("/unknown-events/stats", response_model=dict[str, int])
+async def unknown_events_stats(
+    lesson_id: int | None = Query(None, ge=1),
+    session: AsyncSession = Depends(get_session),
+) -> dict[str, int]:
+    """Пропуски по причинам несколькими числами - для экрана метрик.
+
+    Отдельный путь, а не поля в списке: страница точности не должна тянуть все
+    кадры, чтобы показать четыре счётчика.
+    """
+    return await attendance_service.unknown_stats(session, lesson_id=lesson_id)

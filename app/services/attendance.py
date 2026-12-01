@@ -18,6 +18,7 @@
 import math
 from dataclasses import dataclass
 from datetime import date, datetime, time, timezone
+from decimal import Decimal
 
 from sqlalchemy import func, select, update
 from sqlalchemy.dialects.postgresql import insert as pg_insert
@@ -27,8 +28,14 @@ from app.core.config import get_settings
 from app.services import storage
 from app.services.lessons import LessonNotFound, get_lesson
 from app.services.students import StudentNotFound, get as get_student
-from db.enums import AttendanceStatus
-from db.models import AttendanceRecord, Discipline, Lesson, Student
+from db.enums import AttendanceStatus, DetectionReason
+from db.models import (
+    AttendanceRecord,
+    Discipline,
+    Lesson,
+    Student,
+    UnknownDetection,
+)
 
 # LessonNotFound и get_lesson импортируются из app/services/lessons.py.
 # Держать здесь свои копии нельзя: два класса с одним именем - это случай,
@@ -673,6 +680,128 @@ async def set_manual_record(
     await session.commit()
     await session.refresh(record)
     return record, delay, edited_at
+
+
+async def register_unknown(
+    session: AsyncSession,
+    *,
+    lesson_id: int,
+    captured_at: datetime,
+    frame_object_key: str,
+    reason: str,
+    confidence: Decimal | None = None,
+) -> tuple[int | None, bool]:
+    """Принять кадр с лицом, который не удалось опознан.
+
+    Возвращает (id, created). created=False означает, что такой кадр уже был
+    принят ранее - повторная доставка после сетевого сбоя не создаёт дубль, а
+    удвоение знаменателя метрики точности исказило бы её сильнее, чем потеря
+    одного события.
+
+    Проверки кадра повторяют register() дословно (формат -> существование
+    объекта), потому что иначе два входа отвечают на одну и ту же поломку
+    CV-процесса разными кодами, и исполнителю придётся разбирать логи.
+
+    Здесь НЕТ проверки студента: опознанного человека нет, и это смысл записи.
+    Временного окна тоже нет: лицо, замеченное после конца пары, всё ещё
+    событие, которое CV-процесс хотел обработать, и для метрик оно нужно.
+    """
+    lesson = await get_lesson(session, lesson_id)
+
+    if not storage.is_frame_key(frame_object_key):
+        raise InvalidFrameKey(frame_object_key)
+
+    settings = get_settings()
+    if not await storage.object_exists(settings.s3_bucket_frames, frame_object_key):
+        raise FrameMissing(frame_object_key)
+
+    stmt = (
+        pg_insert(UnknownDetection)
+        .values(
+            lesson_id=lesson.id,
+            captured_at=_as_aware(captured_at),
+            frame_object_key=frame_object_key,
+            reason=reason,
+            confidence=confidence,
+        )
+        .on_conflict_do_nothing(index_elements=["lesson_id", "frame_object_key"])
+        .returning(UnknownDetection.id)
+    )
+    inserted = (await session.execute(stmt)).scalar()
+
+    if inserted is not None:
+        await session.commit()
+        return inserted, True
+
+    # Конфликт: кадр уже в журнале пропусков. Достаём его id, чтобы ответ был
+    # одинаковой формы в обеих ветках.
+    existing = await session.scalar(
+        select(UnknownDetection.id).where(
+            UnknownDetection.lesson_id == lesson_id,
+            UnknownDetection.frame_object_key == frame_object_key,
+        )
+    )
+    await session.rollback()
+    return existing, False
+
+
+async def list_unknown(
+    session: AsyncSession,
+    *,
+    lesson_id: int | None = None,
+    reason: str | None = None,
+    offset: int = 0,
+    limit: int = 50,
+) -> tuple[list[UnknownDetection], int]:
+    """Журнал пропусков: сколько лиц не опознано и почему.
+
+    Без этого списка метрика точности остаётся unverifiable: AC требует
+    пометку о нераспознанном кадре, и эта пометка должна быть где-то видна.
+    """
+    conditions = []
+    if lesson_id is not None:
+        conditions.append(UnknownDetection.lesson_id == lesson_id)
+    if reason is not None:
+        conditions.append(UnknownDetection.reason == reason)
+
+    base = select(UnknownDetection)
+    count_stmt = select(func.count()).select_from(UnknownDetection)
+    for condition in conditions:
+        base = base.where(condition)
+        count_stmt = count_stmt.where(condition)
+
+    total = (await session.execute(count_stmt)).scalar_one()
+    stmt = (
+        base.order_by(UnknownDetection.captured_at.desc(), UnknownDetection.id.desc())
+        .offset(offset)
+        .limit(limit)
+    )
+    items = list((await session.execute(stmt)).scalars().all())
+    return items, total
+
+
+async def unknown_stats(
+    session: AsyncSession, *, lesson_id: int | None = None
+) -> dict[str, int]:
+    """Пропуски по причинам одной выдачей - для экрана метрик, а не списка.
+
+    Считается запросом, а не на фронте: страница точности не должна тянуть
+    все кадры, чтобы показать четыре числа.
+    """
+    stmt = (
+        select(UnknownDetection.reason, func.count())
+        .group_by(UnknownDetection.reason)
+    )
+    if lesson_id is not None:
+        stmt = stmt.where(UnknownDetection.lesson_id == lesson_id)
+
+    rows = (await session.execute(stmt)).all()
+    # Нули для причин, которых нет: фронт не должен различать «0» и «нет поля».
+    stats = {reason: 0 for reason in DetectionReason.values()}
+    for reason, count in rows:
+        stats[reason] = count
+    stats["total"] = sum(stats.values())
+    return stats
 
 
 async def journal_for_lesson(

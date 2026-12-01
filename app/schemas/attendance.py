@@ -1,11 +1,12 @@
 """Схемы посещаемости: событие от CV-модуля и журнал пары."""
 
 from datetime import datetime, time
+from decimal import Decimal
 from typing import Literal
 
 from pydantic import BaseModel, ConfigDict, Field
 
-from db.enums import AttendanceStatus
+from db.enums import AttendanceStatus, DetectionReason
 
 # Исходы обработки события. Literal, а не str: OpenAPI отдаёт enum, и фронт
 # получает список допустимых значений в контракте, а не в переписке.
@@ -100,6 +101,67 @@ class AttendanceRecordUpdate(BaseModel):
     # Обязателен NULL ровно у ABSENT - это требует CHECK в БД, и схема
     # не должна давать клиенту прислать время вместе с отсутствием.
     entry_time: datetime | None = None
+
+
+class UnknownDetectionCreate(BaseModel):
+    """Кадр, в котором лицо есть, но опознать не удалось.
+
+    student_id здесь нет намеренно: отсутствие студента и есть смысл записи.
+    В журнале посещаемости такому месту не нашлось бы - attendance_records.
+    student_id NOT NULL, и придумывать человека нельзя.
+    """
+
+    lesson_id: int = Field(ge=1)
+    captured_at: datetime = Field(description="Момент детекции")
+    frame_object_key: str = Field(
+        min_length=1,
+        max_length=512,
+        description="Кадр-доказательство: frames/<lesson_id>/<uuid4>.jpg",
+    )
+    reason: DetectionReason = Field(
+        description="Почему не опознан; список закрыт CHECK-ом в БД"
+    )
+    confidence: Decimal | None = Field(
+        default=None,
+        ge=0,
+        le=1,
+        description="Близость лучшего кандидата к эталону. Не принимается "
+        "произвольным числом: вне 0..1 это уже не косинус, и порог по нему "
+        "не подбирается",
+    )
+
+
+class UnknownDetectionRead(BaseModel):
+    model_config = ConfigDict(from_attributes=True)
+
+    id: int
+    lesson_id: int
+    captured_at: datetime
+    frame_object_key: str
+    reason: DetectionReason
+    confidence: Decimal | None = None
+    created_at: datetime
+
+
+class UnknownDetectionList(BaseModel):
+    items: list[UnknownDetectionRead]
+    total: int
+
+
+class UnknownEventResult(BaseModel):
+    """Итог приёма нераспознанного кадра.
+
+    created, а не просто 201: повторная доставка того же кадра (ретрай после
+    сетевого сбоя) обязана быть различима, иначе CV-процесс не поймёт, ушёл ли
+    кадр в журнал. Дубль при этом не создаётся - UNIQUE (lesson_id,
+    frame_object_key) и DO NOTHING.
+    """
+
+    id: int | None = None
+    lesson_id: int
+    created: bool = Field(
+        description="False - такой кадр уже был принят ранее, ничего не записано"
+    )
 
 
 class AttendanceRecordSet(BaseModel):
