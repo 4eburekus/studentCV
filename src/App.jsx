@@ -15,6 +15,9 @@ import { DisciplinesPage } from './features/admin/DisciplinesPage';
 import { AdminStudentsPage } from './features/admin/AdminStudentsPage';
 import { AdminSchedulePage } from './features/admin/AdminSchedulePage';
 
+// Окно распознавания лиц
+import { RecognitionWindow } from './features/recognition/RecognitionWindow';
+
 import { ToastContainer } from './components/ui/ToastContainer';
 
 import './App.css';
@@ -24,6 +27,7 @@ const Nav = () => (
     <div className="flex gap-6">
       <Link to="/schedule" className="hover:underline">Расписание</Link>
       <Link to="/students" className="hover:underline">Студенты</Link>
+      <Link to="/recognition" className="hover:underline">Распознавание</Link>
       <Link to="/admin/teachers" className="hover:underline">Админка</Link>
     </div>
   </nav>
@@ -41,6 +45,7 @@ export default function App() {
         <Route path="/schedule" element={<SchedulePage />} />
         <Route path="/lessons/:lessonId" element={<LessonJournalPage />} />
         <Route path="/students" element={<StudentsPage />} />
+        <Route path="/recognition" element={<RecognitionWindow />} />
 
         {/* Админ-панель с общим Layout (Sidebar) */}
         <Route path="/admin" element={<AdminLayout />}>
