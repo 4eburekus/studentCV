@@ -15,7 +15,6 @@ import { DisciplinesPage } from './features/admin/DisciplinesPage';
 import { AdminStudentsPage } from './features/admin/AdminStudentsPage';
 import { AdminSchedulePage } from './features/admin/AdminSchedulePage';
 
-import { NotificationBell } from './components/ui/NotificationBell';
 import { ToastContainer } from './components/ui/ToastContainer';
 
 import './App.css';
@@ -27,7 +26,6 @@ const Nav = () => (
       <Link to="/students" className="hover:underline">Студенты</Link>
       <Link to="/admin/teachers" className="hover:underline">Админка</Link>
     </div>
-    <NotificationBell />
   </nav>
 );
 
