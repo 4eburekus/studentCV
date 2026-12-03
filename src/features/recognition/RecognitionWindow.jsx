@@ -50,7 +50,7 @@ export const RecognitionWindow = () => {
           <div className="relative w-full aspect-video bg-gray-900 rounded-lg overflow-hidden border border-gray-200">
             
             {/* Заглушка под видеопоток */}
-            <div className="absolute inset-0 flex items-center justify-center bg-[radial-gradient(ellipse_at_center,_var(--tw-gradient-stops))] from-gray-800 to-gray-950">
+            <div className="absolute inset-0 flex items-center justify-center bg-[radial-gradient(ellipse_at_center,var(--tw-gradient-stops))] from-gray-800 to-gray-950">
               <span className="text-gray-500 font-mono text-sm animate-pulse tracking-widest">
                 [ ОЖИДАНИЕ ВИДЕОПОТОКА... ]
               </span>
