@@ -27,7 +27,12 @@ from sqlalchemy.ext.asyncio import AsyncSession
 from app.core.config import get_settings
 from app.services import storage
 from app.services.lessons import LessonNotFound, get_lesson
-from app.services.students import StudentNotFound, get as get_student
+from app.services.students import (
+    InvalidGroupNumber,
+    StudentNotFound,
+    get as get_student,
+    validate_group_number,
+)
 from db.enums import AttendanceStatus, DetectionReason
 from db.models import (
     AttendanceRecord,
@@ -802,6 +807,105 @@ async def unknown_stats(
         stats[reason] = count
     stats["total"] = sum(stats.values())
     return stats
+
+
+MAX_REPORT_LESSONS = 200
+
+
+class ReportRangeTooWide(Exception):
+    """В выбранном окне слишком много пар.
+
+    Ограничение нужно, потому что обязательность дат сама по себе ширину не
+    ограничивает: запрос 2000..2099 физически возможен и вернул бы матрицу на
+    всю базу в одном ответе. Молча урезать выборку нельзя (фронт показал бы
+    неполный отчёт как полный), поэтому - явный отказ с числом.
+    """
+
+    def __init__(self, lessons: int, limit: int) -> None:
+        super().__init__(
+            f"the period contains more than {limit} lessons; narrow the date "
+            f"range (at least {lessons} pairs match)"
+        )
+
+
+async def report_for_group(
+    session: AsyncSession,
+    *,
+    group_number: str,
+    date_from: date,
+    date_to: date,
+    discipline_id: int | None = None,
+) -> tuple[list[tuple[Lesson, str | None]], list[tuple[Student, dict[int, AttendanceRecord]]]]:
+    """Отчёт «пары × студенты» за период - двумя запросами, не шестьюдесятью.
+
+    Строки берутся из ЖУРНАЛА, а не из текущего состава группы (решение от
+    19.11.2026): студент, переведённый в другую группу после закрытия пары,
+    остаётся в старых парах, иначе сданная история исчезала бы из отчёта при
+    каждом переводе. Фактическая группа студента возвращается как есть - по
+    расхождению с запрошенной фронт видит «переведён» без отдельного флага.
+
+    Возвращает (пары с именами дисциплин, строки), где строка - (студент,
+    {lesson_id: запись}).
+
+    Реализация - ДВА запроса на весь отчёт:
+      1. пары с именем дисциплины (JOIN) и limit = MAX+1 - так проверка
+         «слишком широко» не стоит отдельного COUNT, и имена дисциплин не
+         требуют третьего round-trip;
+      2. ВСЕ записи периода вторым запросом (JOIN Student). Именно ради этого
+         эндпоинт и появился: обход по /journal стоит один запрос на пару,
+         семестр = 60+ запросов, и параллельность их не ускоряет (uvicorn один,
+         запросы сериализуются на БД - замерено).
+    """
+    validate_group_number(group_number)
+
+    conditions = [
+        Lesson.group_number == group_number,
+        Lesson.lesson_date >= date_from,
+        Lesson.lesson_date <= date_to,
+    ]
+    if discipline_id is not None:
+        conditions.append(Lesson.discipline_id == discipline_id)
+
+    lessons = list(
+        (
+            await session.execute(
+                select(Lesson, Discipline.name)
+                .join(Discipline, Discipline.id == Lesson.discipline_id)
+                .where(*conditions)
+                .order_by(Lesson.lesson_date, Lesson.start_time, Lesson.id)
+                .limit(MAX_REPORT_LESSONS + 1)
+            )
+        )
+        .all()
+    )
+    if len(lessons) > MAX_REPORT_LESSONS:
+        raise ReportRangeTooWide(len(lessons), MAX_REPORT_LESSONS)
+
+    if not lessons:
+        return [], []
+
+    lesson_rows = [(row[0], row[1]) for row in lessons]
+    lesson_ids = [lesson.id for lesson, _ in lesson_rows]
+
+    rows = await session.execute(
+        select(AttendanceRecord, Student)
+        .join(Student, Student.id == AttendanceRecord.student_id)
+        .where(AttendanceRecord.lesson_id.in_(lesson_ids))
+        # Порядок строк детерминирован по ФИО: без этого список студентов
+        # переставлялся бы между запросами (entry_time у всех ABSENT одинаков -
+        # NULL, и по нему порядок не фиксируется).
+        .order_by(Student.full_name, Student.id, AttendanceRecord.lesson_id)
+    )
+
+    # student_id -> (Student, {lesson_id: record})
+    grouped: dict[int, tuple[Student, dict[int, AttendanceRecord]]] = {}
+    for record, student in rows.all():
+        entry = grouped.setdefault(student.id, (student, {}))
+        # При гонке записи одной пары быть не может (UNIQUE student+lesson),
+        # но перезапись не повредила бы: ключ полный.
+        entry[1][record.lesson_id] = record
+
+    return lesson_rows, list(grouped.values())
 
 
 async def journal_for_lesson(

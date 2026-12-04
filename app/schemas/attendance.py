@@ -1,6 +1,6 @@
 """Схемы посещаемости: событие от CV-модуля и журнал пары."""
 
-from datetime import datetime, time
+from datetime import date, datetime, time
 from decimal import Decimal
 from typing import Literal
 
@@ -192,6 +192,76 @@ class AttendanceRecordUpdateResult(BaseModel):
         default=None, description="Посчитано сервером, не принято из запроса"
     )
     edited_at: datetime
+
+
+class ReportCell(BaseModel):
+    """Одна ячейка матрицы «студент × пара».
+
+    Отдельная модель (а не переиспользование JournalEntry) потому, что здесь
+    нет student_id/full_name/group_number - они уже есть в строке, и дублировать
+    их в каждой ячейке означало бы умножить payload на число пар.
+    """
+
+    model_config = ConfigDict(from_attributes=True)
+
+    lesson_id: int
+    status: AttendanceStatus
+    entry_time: datetime | None = None
+    delay_minutes: int | None = None
+    is_manually_edited: bool = False
+    frame_object_key: str | None = None
+    edited_at: datetime | None = None
+
+
+class ReportRow(BaseModel):
+    """Строка таблицы - студент и его ячейки по парам периода.
+
+    group_number - ФАКТИЧЕСкая группа студента, а не запрошенная. Различие и
+    есть признак перевода: если он отличается от group_number в ответе, человек
+    сменил группу после закрытия части пар, но остаётся в отчёте (решение от
+    19.11.2026: история целая).
+    """
+
+    student_id: int
+    full_name: str
+    group_number: str
+    is_active: bool
+    # Ключ - lesson_id. В JSON он станет строкой; у фронтенда это ровно то,
+    # что нужно: доступ к ячейке за O(1) и отсутствие ячейки отличимо от
+    # «ячейки нет», без передачи null на каждую пустую клетку.
+    cells: dict[int, ReportCell]
+
+
+class ReportLesson(BaseModel):
+    """Колонка таблицы."""
+
+    model_config = ConfigDict(from_attributes=True)
+
+    id: int
+    discipline_id: int
+    discipline_name: str | None = None
+    lesson_date: date
+    start_time: time
+    end_time: time
+    room_number: str | None = None
+    closed_at: datetime | None = None
+
+
+class AttendanceReport(BaseModel):
+    """Матрица «пары × студенты» за период - одним ответом.
+
+    Появился потому, что /journal привязан к одной паре: страница за семестр
+    стоила бы 60+ запросов, а параллельность их не ускоряет (uvicorn один).
+    Здесь вся таблица приходит за три запроса на сервере.
+    """
+
+    group_number: str = Field(description="Запрошенная группа колонок и строк")
+    date_from: date
+    date_to: date
+    lessons: list[ReportLesson] = Field(description="Колонки, отсортированы по дате и началу")
+    rows: list[ReportRow] = Field(description="Строки, отсортированы по ФИО")
+    total_lessons: int
+    total_students: int
 
 
 class JournalEntry(BaseModel):

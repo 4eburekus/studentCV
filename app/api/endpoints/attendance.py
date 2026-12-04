@@ -8,6 +8,8 @@ POST /attendance/events - «передача в систему» из форму
 критерий «без потерь и дублей».
 """
 
+from datetime import date
+
 from fastapi import APIRouter, Depends, HTTPException, Query, Response, status
 from sqlalchemy.ext.asyncio import AsyncSession
 
@@ -16,6 +18,7 @@ from app.api.openapi import R404, R409, R422, R503, merge, ok
 from app.schemas import attendance as schemas
 from app.services import attendance as attendance_service
 from app.services import storage
+from app.services.students import InvalidGroupNumber
 from db.enums import DetectionReason
 
 router = APIRouter()
@@ -179,6 +182,106 @@ async def get_journal(
         ),
         entries=entries,
         total=len(entries),
+    )
+
+
+@router.get(
+    "/report",
+    response_model=schemas.AttendanceReport,
+    responses=merge(R422),
+)
+async def get_report(
+    group_number: str = Query(
+        ...,
+        min_length=4,
+        max_length=20,
+        description="Группа, для которой строится матрица",
+    ),
+    date_from: date = Query(..., description="Начало периода включительно"),
+    date_to: date = Query(..., description="Конец периода включительно"),
+    discipline_id: int | None = Query(None, ge=1),
+    session: AsyncSession = Depends(get_session),
+) -> schemas.AttendanceReport:
+    """Матрица «пары × студенты» за период - колонки, строки, ячейки одним ответом.
+
+    Зачем отдельный эндпоинт, а не обход /journal: /journal привязан к одной
+    паре, поэтому семестр стоил бы 60+ запросов, а параллельность их не
+    ускоряет - uvicorn один, запросы сериализуются на БД (замерено: при
+    concurrency=20 медленнее, чем последовательно). Здесь весь отчёт приходит
+    за два запроса на сервере.
+
+    Строки берутся из журнала, а не из текущего состава группы: переведённый
+    позже студент остаётся в старых парах (решение от 19.11.2026 - иначе сданная
+    история исчезала бы из отчёта при каждом переводе). По group_number в строке
+    фронт видит, что человек уже в другой группе.
+
+    Обе даты обязательны, и этого мало: окно 2000..2099 физически валидно, но
+    вернуло бы матрицу на всю базу. Поэтому есть потолок числа пар
+    (attendance_service.MAX_REPORT_LESSONS), при превышении - явный 422, а не
+    тихое усечение: неполный отчёт, показанный как полный, хуже отказа.
+    """
+    if date_to < date_from:
+        raise HTTPException(
+            status.HTTP_422_UNPROCESSABLE_ENTITY, "date_to must be not earlier than date_from"
+        )
+
+    try:
+        lesson_rows, grouped = await attendance_service.report_for_group(
+            session,
+            group_number=group_number,
+            date_from=date_from,
+            date_to=date_to,
+            discipline_id=discipline_id,
+        )
+    except InvalidGroupNumber as exc:
+        raise HTTPException(status.HTTP_422_UNPROCESSABLE_ENTITY, str(exc)) from exc
+    except attendance_service.ReportRangeTooWide as exc:
+        raise HTTPException(status.HTTP_422_UNPROCESSABLE_ENTITY, str(exc)) from exc
+
+    lessons = [
+        schemas.ReportLesson(
+            id=lesson.id,
+            discipline_id=lesson.discipline_id,
+            discipline_name=name,
+            lesson_date=lesson.lesson_date,
+            start_time=lesson.start_time,
+            end_time=lesson.end_time,
+            room_number=lesson.room_number,
+            closed_at=lesson.closed_at,
+        )
+        for lesson, name in lesson_rows
+    ]
+
+    rows = [
+        schemas.ReportRow(
+            student_id=student.id,
+            full_name=student.full_name,
+            group_number=student.group_number,
+            is_active=student.is_active,
+            cells={
+                lesson_id: schemas.ReportCell(
+                    lesson_id=record.lesson_id,
+                    status=record.status,
+                    entry_time=record.entry_time,
+                    delay_minutes=record.delay_minutes,
+                    is_manually_edited=record.is_manually_edited,
+                    frame_object_key=record.frame_object_key,
+                    edited_at=record.edited_at,
+                )
+                for lesson_id, record in cell_map.items()
+            },
+        )
+        for student, cell_map in grouped
+    ]
+
+    return schemas.AttendanceReport(
+        group_number=group_number,
+        date_from=date_from,
+        date_to=date_to,
+        lessons=lessons,
+        rows=rows,
+        total_lessons=len(lessons),
+        total_students=len(rows),
     )
 
 

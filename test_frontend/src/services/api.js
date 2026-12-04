@@ -184,6 +184,21 @@ export const postAttendanceEvent = (body) =>
 export const getJournal = (lessonId) =>
   request(`/attendance/journal?lesson_id=${lessonId}`);
 
+// Матрица «пары × студенты» за период - вся таблица одним запросом.
+// Все три параметра обязательны. Именно этот эндпоинт нужен странице журнала:
+// /journal привязан к одной паре, а обход по числу пар за семестр даёт 60+
+// запросов, которые не ускоряются параллельностью (сервер один).
+// Ответ: { group_number, date_from, date_to, lessons[], rows[], total_* },
+// где rows[].cells - объект с КЛЮЧАМИ-СТРОКАМИ id пары: пары без отметки в
+// cells нет, пустая ячейка = отсутствие ключа (а не null).
+// Строки берутся из журнала: переведённый позже студент остаётся в старых
+// парах, его фактическая группа - в row.group_number.
+export const getAttendanceReport = ({ group_number, date_from, date_to, discipline_id }) => {
+  const p = new URLSearchParams({ group_number, date_from, date_to });
+  if (discipline_id) p.set('discipline_id', discipline_id);
+  return request(`/attendance/report?${p}`);
+};
+
 // ---------- Attendance: ручная правка (задача 3.3.1) ----------
 // body: { status, entry_time? }. Поля delay_minutes здесь НЕТ намеренно:
 // сервер считает опоздание сам из времени, иначе журнал мог бы показать
