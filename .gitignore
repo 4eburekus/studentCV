@@ -32,3 +32,5 @@ alembic/versions/__pycache__/
 /_*.bat
 /pull.log
 /manifest.txt
+
+/test_photos
