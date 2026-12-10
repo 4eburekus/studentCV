@@ -1,44 +1,37 @@
-// src/App.jsx
 import React from 'react';
 import { BrowserRouter, Routes, Route, Navigate, Link, Outlet } from 'react-router-dom';
 
-// Ваши старые страницы
+// ... ваши старые импорты ...
 import { SchedulePage } from './features/schedule/SchedulePage';
 import { LessonJournalPage } from './features/attendance/LessonJournalPage';
-import { StudentsPage } from './features/students/StudentsPage';
+// import { StudentsPage } from './features/students/StudentsPage'; // УБРАЛИ
 
-// Новые страницы админки
 import { AdminLayout } from './features/admin/AdminLayout';
 import { TeachersPage } from './features/admin/TeachersPage';
 import { LessonsPage } from './features/admin/LessonsPage';
 import { DisciplinesPage } from './features/admin/DisciplinesPage';
 import { AdminStudentsPage } from './features/admin/AdminStudentsPage';
 import { AdminSchedulePage } from './features/admin/AdminSchedulePage';
-
-// Окно распознавания лиц
 import { RecognitionWindow } from './features/recognition/RecognitionWindow';
-
-// Авторизация и Журнал преподавателя
 import { LoginPage } from './features/auth/LoginPage';
+
+// Новые страницы для препода
+import { DisciplinesListPage } from './features/journal/DisciplinesListPage';
 import { TeacherJournalPage } from './features/journal/TeacherJournalPage';
 
 import { ToastContainer } from './components/ui/ToastContainer';
-
 import './App.css';
 
-// Компонент защиты маршрутов
 const ProtectedRoute = () => {
   const token = localStorage.getItem('token');
-  // Если токена нет — редирект на логин
   return token ? <Outlet /> : <Navigate to="/login" replace />;
 };
 
 const Nav = () => (
   <nav className="bg-blue-900 text-white px-6 py-3 flex justify-between items-center">
     <div className="flex gap-6">
-      <Link to="/journal" className="hover:underline font-semibold">Журнал</Link>
+      <Link to="/journal" className="hover:underline font-semibold">Мои журналы</Link>
       <Link to="/schedule" className="hover:underline">Расписание</Link>
-      <Link to="/students" className="hover:underline">Студенты</Link>
       <Link to="/recognition" className="hover:underline">Распознавание</Link>
       <Link to="/admin/teachers" className="hover:underline">Админка</Link>
     </div>
@@ -48,27 +41,24 @@ const Nav = () => (
 export default function App() {
   return (
     <BrowserRouter>
-      {/* Навигацию можно скрыть на странице логина, но для простоты оставим везде */}
       <Nav />
       <Routes>
-        {/* Открытый маршрут только для логина */}
         <Route path="/login" element={<LoginPage />} />
 
-        {/* Все остальные маршруты защищены (требуют токен) */}
         <Route element={<ProtectedRoute />}>
-          {/* Корневой путь ведет на журнал преподавателя */}
           <Route path="/" element={<Navigate to="/journal" replace />} />
           
-          {/* Новый журнал преподавателя */}
-          <Route path="/journal" element={<TeacherJournalPage />} />
+          {/* Список дисциплин препода */}
+          <Route path="/journal" element={<DisciplinesListPage />} />
           
-          {/* Ваши обычные страницы */}
+          {/* Журнал конкретной дисциплины (динамический ID) */}
+          <Route path="/journal/:disciplineId" element={<TeacherJournalPage />} />
+          
           <Route path="/schedule" element={<SchedulePage />} />
           <Route path="/lessons/:lessonId" element={<LessonJournalPage />} />
-          <Route path="/students" element={<StudentsPage />} />
           <Route path="/recognition" element={<RecognitionWindow />} />
+          {/* <Route path="/students" element={<StudentsPage />} /> УБРАЛИ */}
 
-          {/* Админ-панель с общим Layout (Sidebar) */}
           <Route path="/admin" element={<AdminLayout />}>
             <Route index element={<Navigate to="schedule" replace />} />
             <Route path="teachers" element={<TeachersPage />} />
