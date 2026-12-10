@@ -1,22 +1,31 @@
 import React, { useState } from 'react';
 import { useNavigate } from 'react-router-dom';
+import { login as loginRequest } from '../../services/api';
 
 export const LoginPage = () => {
   const navigate = useNavigate();
   const [login, setLogin] = useState('');
   const [password, setPassword] = useState('');
   const [error, setError] = useState('');
+  const [busy, setBusy] = useState(false);
 
-  const handleLogin = (e) => {
+  // Проверка на сервере: bcrypt по password_hash из таблицы teachers, в ответ -
+  // подписанный JWT. Раньше здесь было сравнение login === 'teacher' &&
+  // password === 'Teacher123!' - то есть пароль лежал в собранном бандле, и
+  // «вход» обходился любым запросом с непустым заголовком.
+  const handleLogin = async (e) => {
     e.preventDefault();
-    // Имитация запроса к API (в будущем заменим на POST /auth/login)
-    if (login === 'teacher' && password === 'Teacher123!') {
-      // Сохраняем токен и роль (как указано в инструкции по бэкенду)
-      localStorage.setItem('token', 'mock-jwt-token-12345');
-      localStorage.setItem('role', 'teacher');
-      navigate('/journal'); // После входа ведем в журнал
-    } else {
-      setError('Неверный логин или пароль. (Подсказка: teacher / Teacher123!)');
+    setError('');
+    setBusy(true);
+    try {
+      await loginRequest(login, password);
+      navigate('/journal'); // после входа ведём в список журналов
+    } catch (err) {
+      // 401 приходит одинаковым текстом на «нет такого логина» и на «неверный
+      // пароль» - сервер не должен говорить, какой из двух случаев.
+      setError(typeof err.detail === 'string' ? err.detail : 'Не удалось войти');
+    } finally {
+      setBusy(false);
     }
   };
 
@@ -53,8 +62,9 @@ export const LoginPage = () => {
               required 
             />
           </div>
-          <button type="submit" className="w-full bg-blue-700 hover:bg-blue-800 text-white font-bold py-2.5 rounded-lg transition-colors shadow-sm mt-2">
-            Войти
+          <button type="submit" disabled={busy}
+            className="w-full bg-blue-700 hover:bg-blue-800 text-white font-bold py-2.5 rounded-lg transition-colors shadow-sm mt-2 disabled:opacity-50">
+            {busy ? 'Проверка…' : 'Войти'}
           </button>
         </form>
       </div>

@@ -62,6 +62,72 @@ async def get(session: AsyncSession, discipline_id: int) -> Discipline:
     return discipline
 
 
+async def list_for_teacher(
+    session: AsyncSession, teacher_id: int, *, offset: int = 0, limit: int = 50
+) -> tuple[list[dict], int]:
+    """Предложения журнала для преподавателя: пара (дисциплина, группа).
+
+    Нужен именно этот список, а не GET /disciplines?teacher_id=: карточка
+    журнала обязана однозначно задавать матрицу, а одна дисциплина ведётся
+    многими группами (на стенде у дисциплины id=1 их 191). Список одних
+    дисциплин оставил бы вопрос «журнал какой группы открыть» без ответа, и
+    фронт решился бы его фильтром по первой попавшейся группе.
+
+    Дисциплина без пар тоже возвращается (group_number=None): преподаватель
+    ведёт предмет, расписание ещё не заведено. Молча исключить её означало бы
+    показать преподавателю «у меня нет дисциплин», когда их просто не поставили.
+
+    total - число строк группировки, то есть число карточек, а не число
+    дисциплин: пагинация считается по тому, что видит пользователь.
+    """
+    row_count = (
+        select(
+            Discipline.id,
+            Discipline.name,
+            Lesson.group_number,
+            func.count(Lesson.id).label("lessons"),
+        )
+        .join(Lesson, Lesson.discipline_id == Discipline.id, isouter=True)
+        .where(Discipline.teacher_id == teacher_id)
+        .group_by(Discipline.id, Discipline.name, Lesson.group_number)
+        .subquery()
+    )
+
+    total = (
+        await session.execute(select(func.count()).select_from(row_count))
+    ).scalar_one()
+
+    stmt = (
+        select(
+            Discipline.id,
+            Discipline.name,
+            Lesson.group_number,
+            func.count(Lesson.id),
+        )
+        .join(Lesson, Lesson.discipline_id == Discipline.id, isouter=True)
+        .where(Discipline.teacher_id == teacher_id)
+        .group_by(Discipline.id, Discipline.name, Lesson.group_number)
+        # NULL в конце: дисциплина без расписания идёт после заведённых, чтобы
+        # список открывался живыми предметами.
+        .order_by(Discipline.name, Lesson.group_number.nulls_last(), Discipline.id)
+        .offset(offset)
+        .limit(limit)
+    )
+
+    rows = [
+        {
+            "discipline_id": discipline_id,
+            "name": name,
+            "group_number": group_number,
+            "lessons": lessons,
+        }
+        for discipline_id, name, group_number, lessons in (
+            await session.execute(stmt)
+        ).all()
+    ]
+    return rows, total
+
+
 async def teacher_name(session: AsyncSession, teacher_id: int) -> str | None:
     """Имя владельца для ответа одиночного CRUD-объекта."""
     return await session.scalar(select(Teacher.full_name).where(Teacher.id == teacher_id))

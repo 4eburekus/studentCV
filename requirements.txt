@@ -5,6 +5,9 @@ pydantic==2.*
 pydantic-settings==2.*
 python-dotenv==1.*
 bcrypt==4.*
+# Вход преподавателя: подпись и проверка JWT (app/services/auth.py).
+# --no-deps достаточно: обязательных зависимостей у пакета нет.
+PyJWT==2.10.*
 
 # API-срез
 fastapi==0.115.*

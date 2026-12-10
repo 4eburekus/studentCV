@@ -260,6 +260,7 @@ async def get_report(
             is_active=student.is_active,
             cells={
                 lesson_id: schemas.ReportCell(
+                    record_id=record.id,
                     lesson_id=record.lesson_id,
                     status=record.status,
                     entry_time=record.entry_time,

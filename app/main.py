@@ -10,7 +10,7 @@ from contextlib import asynccontextmanager
 from fastapi import FastAPI
 from fastapi.middleware.cors import CORSMiddleware
 
-from app.api.endpoints import health
+from app.api.endpoints import auth, health
 from app.api.router import api_router
 from app.core.config import get_settings, validate_settings
 from app.services.lesson_closer import close_overdue_loop
@@ -21,14 +21,15 @@ from db.session import dispose_engine
 async def lifespan(app: FastAPI) -> AsyncIterator[None]:
     """Старт: конфигурация -> гарантия бакетов/версий. Стоп: закрытие пула.
 
-    validate_settings поднимает RuntimeError, если AUTH_STUB_ENABLED=false, -
-    приложение тогда не стартует вовсе. Это намеренно: dist-окружение не должно
-    молча поднять сервер с незакрытым требованием №11.
+    validate_settings поднимает RuntimeError, если AUTH_STUB_ENABLED=false, но
+    JWT_SECRET оставлен значением по умолчанию, - приложение тогда не стартует
+    вовсе. Это намеренно: dist не должен выглядеть защищённым, пока подпись
+    токена может подделать любой, кто прочитал репозиторий.
 
     ensure_buckets вызывается до первого запроса, а не при первой загрузке
     фото, потому что versioning обязан быть включён ДО первой записи объекта:
     версии у ранее записанных объектов не появляются задним числом (согласование
-    хранилища, 10.11.2026). Проблемы провижининга НЕ валат приложение: хранилище
+    хранилища, 10.11.2026). Проблемы провижининга НЕ валят приложение: хранилище
     может лежать во время старта (например, оно ещё разворачивается или это
     прогон тестов), а healthz честно покажет degraded/unconfigured и причина
     будет в app.state.storage_warnings.
@@ -89,7 +90,8 @@ def create_app() -> FastAPI:
     #
     # origins - список из конфига, не "*": wildcard с allow_credentials=True
     # браузеры отвергают, а wildcard без учётных данных открыл бы API кому
-    # попало, при том что требование N11 (реальный вход) ещё не закрыто.
+    # попало, при том что разграничения прав между преподавателями (часть
+    # требования №11) ещё нет.
     app.add_middleware(
         CORSMiddleware,
         allow_origins=[
@@ -106,6 +108,10 @@ def create_app() -> FastAPI:
     # контейнера, у которого нет учётных данных, и он не входит в контракт
     # для фронтенда. Контрактные роутеры - под api_router.
     app.include_router(health.router, tags=["health"])
+    # Вход подключается до api_router, а не внутрь него: api_router закрыт
+    # зависимостью get_current_teacher целиком, и POST /auth/login под ней
+    # был бы недостижим - логиниться нужно без токена.
+    app.include_router(auth.router, prefix="/api/v1/auth", tags=["auth"])
     app.include_router(api_router)
     return app
 

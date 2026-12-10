@@ -204,6 +204,10 @@ class ReportCell(BaseModel):
 
     model_config = ConfigDict(from_attributes=True)
 
+    # id самой записи. Нужен, чтобы страница могла отправить
+    # PATCH /attendance/records/{id} из ячейки: без него правка из матрицы
+    # физически невозможна (lesson_id+student_id эндпоинт правки не принимает).
+    record_id: int
     lesson_id: int
     status: AttendanceStatus
     entry_time: datetime | None = None

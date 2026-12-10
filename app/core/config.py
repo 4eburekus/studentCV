@@ -61,10 +61,36 @@ class Settings(BaseSettings):
     )
 
     # --- Авторизация ------------------------------------------------------------
-    # STUB: требование №11 (доступ только у авторизованного преподавателя)
-    # реальным входом не закрыто. См. app/dependencies.get_current_teacher.
+    # Вход реализован (app/services/auth.py, POST /api/v1/auth/login), но в dev
+    # остаётся включённой ветка, принимающая произвольную строку вместо JWT, -
+    # иначе 143 существующих теста и CV-процесс (шлют Bearer smoke / Bearer dev)
+    # сломались бы одним переключением. См. app/dependencies.get_current_teacher.
+    # Разграничения прав между преподавателями пока нет (часть требования №11).
     auth_stub_login: str = Field(default="teacher", alias="AUTH_STUB_LOGIN")
     auth_stub_enabled: bool = Field(default=True, alias="AUTH_STUB_ENABLED")
+
+    # Подпись JWT (HS256). Проверка включена ВСЕГДА, когда токен не проходит по
+    # двум исключениям ниже, - так код входа существует и работает, а не лежит
+    # за флагом, который в dev никогда не включают.
+    jwt_secret: str = Field(
+        default="dev-only-secret-change-me",
+        alias="JWT_SECRET",
+        min_length=16,
+        description="HS256-секрет. В dist ОБЯЗАТЕЛЬНО заменить: значение по "
+        "умолчанию лежит в открытом репозитории, и подпись с ним может "
+        "подделать кто угодно",
+    )
+    jwt_ttl_minutes: int = Field(
+        default=720,
+        alias="JWT_TTL_MINUTES",
+        description="Срок жизни токена входа; 720 = 12 часов (учебный день)",
+    )
+
+    # Сервисный токен CV-процесса. cv_module ходит с `Authorization: Bearer dev`
+    # (cv_module/insightface/gallery.py), и требовать от нативного процесса
+    # пользовательский вход - способ однажды потерять распознавание из-за
+    # истёкшего токена. Значение по умолчанию совпадает с тем, что уже в коде CV.
+    cv_service_token: str = Field(default="dev", alias="CV_SERVICE_TOKEN")
 
     # --- Бизнес-правила ---------------------------------------------------------
     # Требование №8: эталонных фото на студента от 1 до 5.
@@ -98,12 +124,18 @@ def validate_settings(settings: Settings) -> None:
     """Проверка конфигурации при старте.
 
     Заглушка авторизации не имеет права уехать в прод по невнимательности:
-    при AUTH_STUB_ENABLED=false приложение не поднимается, пока требование
-    №11 не закрыто реальным входом (сессии/JWT, интеграция с ЕИОС).
+    при AUTH_STUB_ENABLED=false приложение поднимается только с реальным входом.
+
+    Вход (POST /auth/login, проверка подписи JWT) существует, поэтому false
+    - рабочий режим, а не запрет на старт. Проверяется другое: что задан не
+    дефолтный секрет. Смысл в том, что AUTH_STUB_ENABLED=false со значением
+    JWT_SECRET из репозитория опаснее заглушки: приложение выглядит
+    защищённым, а подписать токен сможет любой, кто прочитал README.
     """
-    if not settings.auth_stub_enabled:
+    if not settings.auth_stub_enabled and settings.jwt_secret == "dev-only-secret-change-me":
         raise RuntimeError(
-            "AUTH_STUB_ENABLED=false, но реальный вход ещё не реализован: "
-            "требование N11 не закрыто. Включите заглушку (AUTH_STUB_ENABLED=true) "
-            "для разработки либо дождитесь среза авторизации."
+            "AUTH_STUB_ENABLED=false, но JWT_SECRET оставлен значением по "
+            "умолчанию из репозитория: подписать токен сможет кто угодно. "
+            "Задайте криптостойкий JWT_SECRET (или верните AUTH_STUB_ENABLED=true "
+            "для разработки)."
         )

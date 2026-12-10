@@ -81,7 +81,10 @@ async def list_lessons(
     *,
     discipline_id: int | None = None,
     lesson_date: date | None = None,
+    date_from: date | None = None,
+    date_to: date | None = None,
     group_number: str | None = None,
+    teacher_id: int | None = None,
     offset: int = 0,
     limit: int = 50,
 ) -> tuple[list[tuple[Lesson, str | None]], int]:
@@ -95,17 +98,35 @@ async def list_lessons(
         conditions.append(Lesson.discipline_id == discipline_id)
     if lesson_date is not None:
         conditions.append(Lesson.lesson_date == lesson_date)
+    # Диапазон нужен странице «расписание на неделю»: без него фронт тянул бы
+    # 5 отдельных запросов по дням (или все пары и фильтровал на клиенте, что
+    # при limit=500 на живой базе уже не работает).
+    if date_from is not None:
+        conditions.append(Lesson.lesson_date >= date_from)
+    if date_to is not None:
+        conditions.append(Lesson.lesson_date <= date_to)
     # Фильтр по группе обязателен: теперь у одной дисциплины в один слот
     # столько пар, сколько групп её посещают. Без него «расписание на сегодня»
     # смешал бы группы в одну простыню.
     if group_number is not None:
         conditions.append(Lesson.group_number == group_number)
+    # Преподаватель связан через дисциплину: в lessons нет teacher_id, и это
+    # не упущение, а следствие того, что владеет предметом дисциплина.
+    if teacher_id is not None:
+        conditions.append(Discipline.teacher_id == teacher_id)
 
     base = (
         select(Lesson, Discipline.name)
         .join(Discipline, Discipline.id == Lesson.discipline_id)
     )
-    count_stmt = select(func.count()).select_from(Lesson)
+    # COUNT обязан считать по тому же JOIN: без него фильтр по teacher_id
+    # завысил бы total (все пары вместо пар преподавателя), и пагинация
+    # показала бы пустые страницы.
+    count_stmt = (
+        select(func.count())
+        .select_from(Lesson)
+        .join(Discipline, Discipline.id == Lesson.discipline_id)
+    )
     for condition in conditions:
         base = base.where(condition)
         count_stmt = count_stmt.where(condition)

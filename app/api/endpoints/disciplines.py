@@ -10,7 +10,7 @@ from sqlalchemy.exc import IntegrityError
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from app.api.openapi import R404, R409, merge
-from app.dependencies import Pagination, get_session, pagination_params
+from app.dependencies import Pagination, get_current_teacher, get_session, pagination_params
 from app.schemas import discipline as schemas
 from app.services import disciplines as disciplines_service
 
@@ -78,6 +78,31 @@ async def list_disciplines(
     )
     return schemas.DisciplineList(
         items=[_read(discipline, name) for discipline, name in rows], total=total
+    )
+
+
+@router.get("/mine", response_model=schemas.TeacherDisciplines)
+async def list_my_disciplines(
+    page: Pagination = Depends(pagination_params),
+    session: AsyncSession = Depends(get_session),
+    teacher=Depends(get_current_teacher),
+) -> schemas.TeacherDisciplines:
+    """Дисциплины вошедшего преподавателя - карточки журнала.
+
+    Преподаватель берётся из токена, а не из параметра: страница не может
+    попросить чужой журнал, подставив teacher_id.
+
+    Объявлен ДО /{discipline_id}: FastAPI сопоставляет маршруты в порядке
+    объявления, и «mine» иначе ушёл бы в int-параметр с 422.
+    """
+    rows, total = await disciplines_service.list_for_teacher(
+        session, teacher.id, offset=page.offset, limit=page.limit
+    )
+    return schemas.TeacherDisciplines(
+        teacher_id=teacher.id,
+        teacher_full_name=teacher.full_name,
+        items=[schemas.TeacherDiscipline(**row) for row in rows],
+        total=total,
     )
 
 

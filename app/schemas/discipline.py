@@ -29,6 +29,32 @@ class DisciplineCreate(BaseModel):
     teacher_id: int = Field(ge=1)
 
 
+class TeacherDiscipline(BaseModel):
+    """Карточка журнала: дисциплина + группа.
+
+    Именно пара, а не одна дисциплина: у одной дисциплины могут быть пары
+    многих групп (на стенде у id=1 их 191), и журнал «по дисциплине» без группы
+    не определён.
+
+    lessons - число пар, чтобы список показывал объём до перехода; group_number
+    = None у дисциплины без расписания (преподаватель её ведёт, пары ещё не
+    заведены) - такие карточки тоже отдаются, иначе преподаватель увидел бы
+    «дисциплин нет» вместо «расписание не заведено».
+    """
+
+    discipline_id: int
+    name: str
+    group_number: str | None = None
+    lessons: int = 0
+
+
+class TeacherDisciplines(BaseModel):
+    teacher_id: int
+    teacher_full_name: str
+    items: list[TeacherDiscipline]
+    total: int
+
+
 class DisciplineUpdate(BaseModel):
     """Частичная правка; не переданное поле остаётся как было."""
 
