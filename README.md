@@ -9,6 +9,9 @@ Docker Desktop, Python 3.10+ (в контейнере), Node 18+ (только �
 
 ## Первый запуск
 ```
+python -m venv .venv     # добавление виртуального окружения
+.venv\Scripts\Activate.ps1       # переход в окружение
+pip install -r requirements.txt      # установка зависимостей
 cp .env.example .env                                   # и заполнить пароли
 docker compose up -d --build                           # db + storage + backend + pgadmin
 docker compose run --rm backend alembic upgrade head   # схема БД
