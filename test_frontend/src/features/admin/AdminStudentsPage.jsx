@@ -8,7 +8,12 @@ import {
   patchStudent,
 } from '../../services/api';
 
-const GROUP_PATTERN = /^\d{2}-[А-ЯЁ]{3,4}[а-яё]{0,3}-\d{2}$/;
+// Формат от 19.11.2026: две цифры, тире, 2-3 заглавные, ровно 2 строчные,
+// тире, ОДНА цифра (23-ИСбо-1). Дублирует GROUP_NUMBER_REGEX из db/models.py -
+// дублирует осознанно, как и в серверной валидации: это раннее предупреждение
+// в форме, настоящей проверкой остаётся сервер (422 приходит и сюда, и из
+// smoke, и из прямого вызова API).
+const GROUP_PATTERN = /^\d{2}-[А-ЯЁ]{2,3}[а-яё]{2}-\d$/;
 
 export const AdminStudentsPage = () => {
   const [students, setStudents] = useState([]);
@@ -68,7 +73,7 @@ export const AdminStudentsPage = () => {
     e.preventDefault();
     setFormError(null);
     if (!GROUP_PATTERN.test(formData.group_number)) {
-      setFormError('Формат группы: 01-ФИИтт-01 (две цифры, 3–4 буквы, две цифры)');
+      setFormError('Формат группы: 23-ИСбо-1 (две цифры, 2–3 заглавные, 2 строчные, одна цифра)');
       return;
     }
     setIsSaving(true);
@@ -198,7 +203,7 @@ export const AdminStudentsPage = () => {
               </div>
               <div>
                 <label className="block text-sm font-semibold mb-1">Группа</label>
-                <input required type="text" value={formData.group_number} onChange={e => setFormData({ ...formData, group_number: e.target.value })} className="w-full border rounded-lg px-3 py-2 text-sm" placeholder="01-ФИИтт-01" />
+                <input required type="text" value={formData.group_number} onChange={e => setFormData({ ...formData, group_number: e.target.value })} className="w-full border rounded-lg px-3 py-2 text-sm" placeholder="23-ИСбо-1" />
                 {editingItem && formData.group_number !== editingItem.group_number && (
                   <p className="text-xs text-amber-700 mt-1">
                     Уже выставленные «Отсутствовал» останутся за парой прежней

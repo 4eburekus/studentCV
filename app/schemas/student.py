@@ -10,7 +10,7 @@ class StudentCreate(BaseModel):
     group_number: str = Field(
         min_length=4,
         max_length=20,
-        description="Формат 99-АААаа-99, например 01-ФИИтт-01",
+        description="Формат 99-ААаа-9, например 23-ИСбо-1 или 23-СПОбо-1",
     )
     is_active: bool = True
 

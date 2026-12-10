@@ -99,25 +99,41 @@ function Assert-SqlFails {
 }
 
 # --- Cyrillic test data built from char codes ---------------------------------
-# "FIItt" -> 01-FIItt-01 (valid)
-$validGroup = "01-" + [char]0x0424 + [char]0x0418 + [char]0x0418 + [char]0x0442 + [char]0x0442 + "-01"
-# 01-fiitt-01 - lowercase, invalid
-$lowerGroup = "01-" + [char]0x0444 + [char]0x0438 + [char]0x0438 + [char]0x0442 + [char]0x0442 + "-01"
-# 01-FItt-01 - only two capital letters, invalid
-$shortGroup = "01-" + [char]0x0424 + [char]0x0418 + [char]0x0442 + [char]0x0442 + "-01"
+# Format since 19.11.2026: 2 digits, 2-3 CAPITALS, exactly 2 lowercase, 1 digit.
+# Built from char codes because a UTF-8 .ps1 without BOM is parsed as cp1251 by
+# PowerShell 5.1, which corrupts Cyrillic literals (project rule: keep .ps1
+# ASCII, including comments and SQL inside here-strings).
+#
+# validGroup: 2 digits, 2 capitals, 2 lowercase, ONE trailing digit.
+# The previous value 01-FIItt-01 (3 capitals, TWO trailing digits) is invalid
+# since 19.11.2026 - the trailing digits are what broke it, not the letters.
+$validGroup = "23-" + [char]0x0418 + [char]0x0421 + [char]0x0431 + [char]0x043E + "-1"
+# lowerGroup: all lowercase, invalid
+$lowerGroup = "23-" + [char]0x0438 + [char]0x0441 + [char]0x0431 + [char]0x043E + "-1"
+# shortGroup: 4 capitals, no lowercase (the TIPP variant) - cancelled on
+# 19.11.2026. The former "too short" case was 01-FItt-01 (2 capitals), which
+# the NEW format now ACCEPTS; reusing it would turn a negative check into a
+# passing no-op, which is worse than a failing test.
+$shortGroup = "23-" + [char]0x0422 + [char]0x0418 + [char]0x041F + [char]0x041F + "-1"
 # Dedicated group for the cascade test, so it does not touch attendance rows
-$cascadeGroup = "09-" + [char]0x0426 + [char]0x041A + [char]0x0410 + [char]0x0446 + [char]0x0446 + "-09"
+$cascadeGroup = "09-" + [char]0x0426 + [char]0x0410 + [char]0x043A + [char]0x0446 + "-9"
 # Group for the ABSENT / frame-key checks: lessons since 0003 belong to a group,
 # and auto-close writes ABSENT rows for every active student of that group, so
 # these checks need a group of their own that nothing else touches.
-$absentGroup = "08-" + [char]0x0410 + [char]0x0411 + [char]0x0412 + [char]0x0433 + [char]0x0435 + "-08"
+$absentGroup = "08-" + [char]0x0410 + [char]0x0411 + [char]0x0432 + [char]0x0433 + "-8"
+# longGroup: letters are fine, but the trailing course number has TWO digits -
+# invalid since 19.11.2026, and exactly what every pre-existing row looked
+# like. Checked separately, otherwise a regression "\d" -> "\d{2}" passes
+# unnoticed.
+$longGroup = "23-" + [char]0x0418 + [char]0x0421 + [char]0x0431 + [char]0x043E + "-12"
 # Valid photo object key: biometrics/<uuid4>.jpg (format enforced by CHECK).
 $photoKey = "biometrics/" + [guid]::NewGuid().ToString().ToLower() + ".jpg"
 
 Write-Host "=== StudentCV smoke tests ==="
 Write-Host "valid group   : $validGroup"
 Write-Host "invalid (low) : $lowerGroup"
-Write-Host "invalid (2 up): $shortGroup"
+Write-Host "invalid (4 up): $shortGroup"
+Write-Host "invalid (2dig): $longGroup"
 Write-Host ""
 
 # --- 1. group_number CHECK ---------------------------------------------------
@@ -137,20 +153,28 @@ where not exists (
 );
 "@ 'students_group_number_format'
 
-Assert-SqlFails "reject group number with 2 capital letters" @"
+Assert-SqlFails "reject group number with 4 capital letters, no lowercase" @"
 insert into students (full_name, group_number)
-select 'Smoke Bad Short', '$shortGroup'
+select 'Smoke Bad Caps', '$shortGroup'
 where not exists (
     select 1 from students where group_number = '$shortGroup'
+);
+"@ 'students_group_number_format'
+
+Assert-SqlFails "reject group number with two trailing digits" @"
+insert into students (full_name, group_number)
+select 'Smoke Bad Digits', '$longGroup'
+where not exists (
+    select 1 from students where group_number = '$longGroup'
 );
 "@ 'students_group_number_format'
 
 # --- 2. LATE requires delay_minutes -----------------------------------------
 # The test creates its own lesson, so it does not depend on the seeds being loaded.
 Assert-SqlOk "create test discipline and lesson" @"
--- Идемпотентно: после миграции 0004 пара (name, teacher_id) уникальна, и
--- повторный прогон без этого условия падал бы на uq_disciplines_name_teacher_id.
--- Тест обязан быть перезапускаемым: он же и есть проверка схемы для человека.
+-- Idempotent: since migration 0004 the pair (name, teacher_id) is unique, and
+-- a second run without this guard would hit uq_disciplines_name_teacher_id.
+-- The script must be re-runnable: it is the schema check a human relies on.
 insert into disciplines (name, teacher_id)
 select 'Smoke Discipline', (select id from teachers order by id limit 1)
 where not exists (
@@ -172,9 +196,9 @@ where d.name = 'Smoke Discipline'
   );
 "@
 
-# Очистка перед проверками констрейнтов: если запись пары уже есть (прошлый
-# прогон), вставка с where not exists дала бы INSERT 0 0 - «успех» без
-# обращения к CHECK, и тест стал бы ложноположительным.
+# Cleanup before the constraint checks: if the row already exists (previous
+# run), an insert ... where not exists yields INSERT 0 0 - success without
+# ever reaching the CHECK, which turns a regression into a false PASS.
 Assert-SqlOk "clean attendance rows for the test pair" @"
 delete from attendance_records ar
 using students s, lessons l
@@ -456,9 +480,9 @@ Assert-SqlFails "reject the same frame twice for one lesson" @"
 delete from unknown_detections ud
   using lessons l where ud.lesson_id = l.id and l.group_number = '$absentGroup';
 
--- Ключ обязан быть валидным по формату: иначе обе вставки отвергаются
--- ck_unknown_detections_frame_key_format, и проверка «повтор не создаёт дубль»
--- проходила бы по неверной причине. uuid фиксирован, чтобы вставки совпадали.
+-- The key must be valid per format: otherwise both inserts are rejected by
+-- ck_unknown_detections_frame_key_format, and the "repeat is not a duplicate"
+-- check would pass for the wrong reason. The uuid is fixed so rows collide.
 insert into unknown_detections (lesson_id, captured_at, frame_object_key, reason, confidence)
 select l.id, (current_date + 120) + time '09:19',
        'frames/' || l.id || '/00000000-0000-0000-0000-000000000001.jpg', 'no_match', null

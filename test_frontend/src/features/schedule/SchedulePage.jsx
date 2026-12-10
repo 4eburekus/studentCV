@@ -28,8 +28,8 @@ export const SchedulePage = () => {
     setLoading(true);
     setTimeout(() => {
       setLessons([
-        { id: 1, lesson_date: new Date().toISOString().slice(0, 10), start_time: '08:30', end_time: '10:00', discipline: 'Управление проектами', group_number: '23-ИСбо-04', auditorium: 'А-301' },
-        { id: 2, lesson_date: new Date().toISOString().slice(0, 10), start_time: '10:15', end_time: '11:45', discipline: 'Веб-разработка', group_number: '23-ИСбо-04', auditorium: 'А-204' }
+        { id: 1, lesson_date: new Date().toISOString().slice(0, 10), start_time: '08:30', end_time: '10:00', discipline: 'Управление проектами', group_number: '23-ИСбо-1', auditorium: 'А-301' },
+        { id: 2, lesson_date: new Date().toISOString().slice(0, 10), start_time: '10:15', end_time: '11:45', discipline: 'Веб-разработка', group_number: '23-ИСбо-1', auditorium: 'А-204' }
       ]);
       setLoading(false);
     }, 500); // имитация загрузки

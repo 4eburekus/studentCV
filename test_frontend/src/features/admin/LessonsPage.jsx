@@ -9,11 +9,12 @@ import {
   patchLesson,
 } from '../../services/api';
 
-// Формат номера группы тот же, что проверяют БД и backend (GROUP_NUMBER_REGEX
-// в db/models.py): 01-ФИИтт-01. Паттерн поля - только раннее предупреждение,
-// настоящей проверкой остаётся сервер: 422 с текстом приходит и сюда, и в
-// smoke, и в API-вызов без фронтенда.
-const GROUP_PATTERN = /^\d{2}-[А-ЯЁ]{3,4}[а-яё]{0,3}-\d{2}$/;
+// Формат номера группы от 19.11.2026 - тот же, что проверяют БД и backend
+// (GROUP_NUMBER_REGEX в db/models.py): 23-ИСбо-1, то есть две цифры, 2-3
+// заглавные, ровно 2 строчные, ОДНА цифра курса. Паттерн поля - только раннее
+// предупреждение, настоящей проверкой остаётся сервер: 422 с текстом приходит
+// и сюда, и в smoke, и в API-вызов без фронтенда.
+const GROUP_PATTERN = /^\d{2}-[А-ЯЁ]{2,3}[а-яё]{2}-\d$/;
 
 const timeHM = (value) => (value ? String(value).slice(0, 5) : '');
 
@@ -93,7 +94,7 @@ export const LessonsPage = () => {
     setFormError(null);
 
     if (!GROUP_PATTERN.test(formData.group_number)) {
-      setFormError('Формат группы: 01-ФИИтт-01 (две цифры, 3–4 буквы, две цифры)');
+      setFormError('Формат группы: 23-ИСбо-1 (две цифры, 2–3 заглавные, 2 строчные, одна цифра)');
       return;
     }
     if (formData.end_time <= formData.start_time) {
@@ -220,7 +221,7 @@ export const LessonsPage = () => {
                   value={formData.group_number}
                   onChange={e => setFormData({ ...formData, group_number: e.target.value })}
                   className="w-full border rounded-lg px-3 py-2 text-sm disabled:bg-gray-100"
-                  placeholder="01-ФИИтт-01"
+                  placeholder="23-ИСбо-1"
                 />
                 <datalist id="known-groups">
                   {groups.map(g => <option key={g} value={g} />)}

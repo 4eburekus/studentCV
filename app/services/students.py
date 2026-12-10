@@ -25,7 +25,7 @@ class InvalidGroupNumber(Exception):
     def __init__(self, value: str) -> None:
         super().__init__(
             f"group number '{value}' does not match the required format "
-            f"{GROUP_NUMBER_REGEX} (example: 01-ФИИтт-01)"
+            f"{GROUP_NUMBER_REGEX} (example: 23-ИСбо-1)"
         )
         self.value = value
 
