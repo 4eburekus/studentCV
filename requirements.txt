@@ -1,8 +1,20 @@
-# CV-модуль (experiments/insightface, experiments/opencv)
+# ---------------------------------------------------------------------------
+# CV-модуль (cv_module/insightface, cv_module/opencv)
+# ---------------------------------------------------------------------------
 # face.py/main.py: insightface.app.FaceAnalysis + buffalo_l (SCRFD + ArcFace)
 insightface==2.*
 onnxruntime==1.*          # CPUExecutionProvider; для GPU заменить на onnxruntime-gpu
 opencv-python==4.*        # cv2: камера, imshow, imdecode
 numpy>=1.26               # эмбеддинги, np.dot в matcher.py
+Pillow>=10                # overlay.py: кириллические подписи поверх кадра
 # tqdm, requests, scipy, scikit-image, onnx подтягиваются как зависимости insightface;
 # requests нужен gallery.py не напрямую, а urllib (stdlib).
+
+# ---------------------------------------------------------------------------
+# Приложение учёта посещаемости (attendance_app)
+# ---------------------------------------------------------------------------
+# GUI: вкладки журнала, камеры и студентов. Essentials вместо полного PySide6 —
+# в PySide6 входит WebEngine (~130 МБ), который приложению не нужен.
+PySide6-Essentials==6.*
+# Импорт студентов из .xlsx и выгрузка журнала в .xlsx (xls читается как csv/tsv)
+openpyxl>=3.1

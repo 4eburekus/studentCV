@@ -1,0 +1,382 @@
+"""Главное окно: журнал, камера и студенты тремя вкладками."""
+
+from __future__ import annotations
+
+from datetime import date
+from pathlib import Path
+
+from PySide6.QtCore import Qt, QTimer
+from PySide6.QtWidgets import (
+    QApplication,
+    QFileDialog,
+    QLabel,
+    QMainWindow,
+    QMessageBox,
+    QProgressBar,
+    QPushButton,
+    QTabWidget,
+    QVBoxLayout,
+    QWidget,
+    QWizard,
+    QWizardPage,
+)
+
+from . import config, import_export, lessons
+from .cv_service import RecognitionService
+from .db import Database
+from .ui.camera_tab import CameraTab
+from .ui.journal_tab import JournalTab
+from .ui.students_tab import StudentsTab
+
+
+class FirstRunPage(QWizardPage):
+    """Первый запуск: куда положить фотографии и где взять список студентов."""
+
+    def __init__(self, window):
+        super().__init__()
+
+        self.window = window
+        self.setTitle("Быстрый старт")
+
+        layout = QVBoxLayout(self)
+
+        layout.addWidget(
+            QLabel(
+                "1. Импортируйте список студентов (колонки «ФИО» и «группа»).\n"
+                "2. Положите фотографии лиц в папку "
+                f"{config.PHOTOS_DIR}\n"
+                "   Имя файла должно совпадать с ФИО студента.\n"
+                "3. Нажмите «Загрузить эталоны» — приложение посчитает эмбеддинги один раз.\n"
+                "4. Включите камеру на вкладке «Камера»."
+            )
+        )
+
+        self.progress = QProgressBar()
+        self.progress.setRange(0, 0)
+        self.progress.setVisible(False)
+        layout.addWidget(self.progress)
+
+        self.result = QLabel("")
+        self.result.setWordWrap(True)
+        layout.addWidget(self.result)
+
+        button = QPushButton("Скопировать фотографии в папку эталонов")
+        button.clicked.connect(self._pick_folder)
+        layout.addWidget(button)
+
+        layout.addStretch()
+
+    def _pick_folder(self) -> None:
+        folder = QFileDialog.getExistingDirectory(self, "Папка с фотографиями", str(config.PHOTOS_DIR))
+
+        if not folder:
+            return
+
+        config.PHOTOS_DIR.mkdir(parents=True, exist_ok=True)
+
+        import shutil
+
+        for path in Path(folder).iterdir():
+            if path.suffix.lower() in config.IMAGE_EXTENSIONS:
+                shutil.copy2(path, config.PHOTOS_DIR / path.name)
+
+        self.result.setText(f"Скопировано файлов: {sum(1 for _ in config.PHOTOS_DIR.iterdir())}")
+
+
+class MainWindow(QMainWindow):
+    def __init__(self):
+        super().__init__()
+
+        self.setWindowTitle(config.APP_NAME)
+        self.resize(1280, 820)
+
+        config.ensure_dirs()
+
+        self.db = Database()
+        lessons.bind_db(self.db)
+        self._pending_status: list[str] = []
+        self.service = RecognitionService(
+            self.db,
+            on_frame=self._on_frame,
+            on_event=self._on_event,
+            on_status=self._queue_status,
+        )
+
+        # Вкладки при первой отрисовке пишут в статус, поэтому строка состояния
+        # должна существовать до них.
+        self.status_label = QLabel("Готово")
+        self.statusBar().addPermanentWidget(self.status_label)
+        self.statusBar().showMessage("Загрузка…")
+
+        self.tabs = QTabWidget()
+        self.setCentralWidget(self.tabs)
+
+        self.journal = JournalTab(self)
+        self.camera = CameraTab(self)
+        self.students = StudentsTab(self)
+
+        self.tabs.addTab(self.journal, "Журнал")
+        self.tabs.addTab(self.camera, "Камера")
+        self.tabs.addTab(self.students, "Студенты")
+
+        self.status_label = QLabel("Готово")
+        self.statusBar().addPermanentWidget(self.status_label)
+        self.statusBar().showMessage("Выберите вкладку")
+
+        # Кадры идут из потока камеры; в GUI трогаем виджеты только через сигнал.
+        self._pending_frames: list = []
+        self._pending_events: list = []
+        self._flush = QTimer(self)
+        self._flush.setInterval(60)
+        self._flush.timeout.connect(self._drain)
+        self._flush.start()
+
+        # Меню обращается к вкладкам, поэтому строится после них.
+        self._build_menu()
+
+        # Мастер запускаем по таймеру: exec() внутри __init__ заблокировал бы
+        # отрисовку, и пользователь увидел бы пустое серое окно.
+        if not self.db.students():
+            QTimer.singleShot(0, self._show_first_run)
+
+    # ------------------------------------------------------------------ #
+    # Меню
+    # ------------------------------------------------------------------ #
+
+    def _build_menu(self) -> None:
+        menu = self.menuBar().addMenu("Файл")
+
+        menu.addAction("Импорт студентов…", lambda: self.students._on_import())
+        menu.addAction("Скачать шаблон csv…", lambda: self.students._on_template())
+        menu.addSeparator()
+        menu.addAction("Выгрузить журнал…", self.export_journal)
+        menu.addAction("Выгрузить время прибытия…", self.export_arrivals)
+        menu.addSeparator()
+        menu.addAction("Обновить эталоны из папки", self.load_references)
+        menu.addSeparator()
+        menu.addAction("Выход", self.close)
+
+        options = self.menuBar().addMenu("Распознавание")
+        options.addAction("Включить / выключить", self._toggle_recognition)
+        options.addAction("Запустить камеру", lambda: self.tabs.setCurrentWidget(self.camera))
+        options.addAction("Остановить камеру", self.camera._on_stop)
+
+        help_menu = self.menuBar().addMenu("Справка")
+        help_menu.addAction("Как пользоваться", self._show_help)
+        help_menu.addAction("Папка данных", lambda: self._open_in_explorer(config.DATA_DIR))
+
+    def _toggle_recognition(self) -> None:
+        self.camera.recognition_box.toggle()
+
+    def _show_help(self) -> None:
+        QMessageBox.information(
+            self,
+            "Как пользоваться",
+            "Журнал — таблица: строки студенты, столбцы даты, значения + / О / -.\n"
+            "Двойной клик по ячейке ставит отметку вручную.\n\n"
+            "Камера — отдельная вкладка. Флажок «Распознавание включено» выключает\n"
+            "узнавание, не выключая саму камеру: лица видны, но журнал не меняется.\n\n"
+            "Студенты — импорт csv/xls/xlsx и состояние эталонов.\n\n"
+            "Файл → Выгрузить журнал — xlsx, csv или pdf со временем прибытия.",
+        )
+
+    # ------------------------------------------------------------------ #
+    # Мост поток -> GUI
+    # ------------------------------------------------------------------ #
+
+    def _on_frame(self, result) -> None:
+        self._pending_frames.append(result)
+
+    def _on_event(self, event) -> None:
+        self._pending_events.append(event)
+
+    def _queue_status(self, message: str) -> None:
+        """Поток камеры не трогает виджеты: сообщения копятся и печатаются в GUI."""
+
+        self._pending_status.append(message)
+
+    def _drain(self) -> None:
+        frames, self._pending_frames = self._pending_frames, []
+        events, self._pending_events = self._pending_events, []
+        statuses, self._pending_status = self._pending_status, []
+
+        if frames:
+            self.camera.on_frame(frames[-1])
+
+        for event in events:
+            self.camera.on_event(event)
+
+        if statuses:
+            self.set_status(statuses[-1])
+
+    # ------------------------------------------------------------------ #
+    # Эталоны
+    # ------------------------------------------------------------------ #
+
+    def load_references(self) -> None:
+        """Считает эмбеддинги из папки photos и обновляет галерею."""
+
+        try:
+            self.service.load_model()
+        except Exception as error:  # noqa: BLE001
+            QMessageBox.critical(
+                self,
+                "Модель не загрузилась",
+                f"InsightFace не стартует: {error}\n\n"
+                "Проверьте, что установлены пакеты из requirements.txt и скачана модель buffalo_l.",
+            )
+            return
+
+        from .cv_service import ReferenceLoader
+
+        loader = ReferenceLoader(self.db, self.service.processor)
+        self.set_status("Считаю эталоны…")
+        QApplication.processEvents()
+
+        report = loader.scan()
+        count = self.service.reload_gallery()
+
+        self.students.reload()
+
+        self.set_status(
+            f"Эталонов: {count} студ. · фото {report['photos']} · новых {report['added']} · "
+            f"уже было {report['skipped']} · без имени {len(report['unmatched'])}"
+        )
+
+        lines = [
+            f"Фотографий в папке: {report['photos']}",
+            f"Эмбеддингов в базе: {sum(len(v) for v in self.service.gallery.values())}",
+            f"Студентов с эталонами: {count}",
+        ]
+
+        if report["unmatched"]:
+            lines.append(f"Не сопоставлено с ФИО ({len(report['unmatched'])}): " + ", ".join(report["unmatched"][:8]))
+
+        if report["weak"]:
+            lines.append(f"Лицо слишком мелкое ({len(report['weak'])}): " + ", ".join(report["weak"][:8]))
+
+        if report["stale"]:
+            lines.append(f"Эталонов без файла в папке: {report['stale']}")
+
+        QMessageBox.information(self, "Эталоны загружены", "\n".join(lines))
+
+    # ------------------------------------------------------------------ #
+    # Экспорт
+    # ------------------------------------------------------------------ #
+
+    def export_journal(self) -> None:
+        path, chosen = QFileDialog.getSaveFileName(
+            self,
+            "Выгрузить журнал",
+            str(config.EXPORT_DIR / f"attendance_{date.today():%Y-%m-%d}.xlsx"),
+            "Excel (*.xlsx);;CSV (*.csv);;PDF (*.pdf);;Старый Excel (*.xls)",
+        )
+
+        if not path:
+            return
+
+        if not Path(path).suffix:
+            path += {
+                "CSV (*.csv)": ".csv",
+                "PDF (*.pdf)": ".pdf",
+                "Excel (*.xlsx)": ".xlsx",
+                "Старый Excel (*.xls)": ".xls",
+            }.get(chosen, ".xlsx")
+
+        group = self.journal.group_box.currentData()
+
+        try:
+            report = import_export.export_journal(
+                self.db,
+                path,
+                group_number=group,
+                since=self.journal.since.date().toPython(),
+                until=self.journal.until.date().toPython(),
+            )
+        except Exception as error:  # noqa: BLE001
+            QMessageBox.critical(self, "Выгрузка не удалась", str(error))
+            return
+
+        self.set_status(
+            f"Выгружено: {report['path']} ({report['rows']} строк, {report['dates']} дат)"
+        )
+
+        answer = QMessageBox.question(
+            self,
+            "Готово",
+            f"Файл сохранён:\n{report['path']}\n\nОткрыть папку?",
+            QMessageBox.StandardButton.Yes | QMessageBox.StandardButton.No,
+        )
+
+        if answer == QMessageBox.StandardButton.Yes:
+            self._open_in_explorer(report["path"].parent)
+
+    def export_arrivals(self) -> None:
+        """Плоская таблица «время прибытия» — требование выгрузки по приходу."""
+
+        path, _ = QFileDialog.getSaveFileName(
+            self,
+            "Выгрузить время прибытия",
+            str(config.EXPORT_DIR / f"arrivals_{date.today():%Y-%m-%d}.csv"),
+            "CSV (*.csv);;Excel (*.xlsx);;PDF (*.pdf)",
+        )
+
+        if not path:
+            return
+
+        header, rows = import_export.arrival_report(self.db, group_number=self.journal.group_box.currentData())
+
+        if not rows:
+            QMessageBox.information(self, "Выгрузка", "Нет ни одной отметки за период.")
+            return
+
+        path = Path(path)
+
+        if path.suffix == ".csv":
+            import_export.export_csv(path, header, rows)
+        elif path.suffix == ".pdf":
+            import_export.export_pdf(path, "Время прибытия на занятие", header, rows)
+        else:
+            import_export.export_xlsx(path, header, rows)
+
+        self.set_status(f"Выгружено: {path} ({len(rows)} записей)")
+
+    @staticmethod
+    def _open_in_explorer(folder: Path) -> None:
+        import subprocess
+        import sys
+
+        if sys.platform == "win32":
+            subprocess.Popen(["explorer", str(folder)])
+
+    # ------------------------------------------------------------------ #
+
+    def set_status(self, message: str) -> None:
+        self.status_label.setText(message)
+        self.statusBar().showMessage(message, 8000)
+
+    def _show_first_run(self) -> None:
+        if getattr(self, "_wizard_shown", False):
+            return
+
+        self._wizard_shown = True
+
+        wizard = QWizard(self)
+        wizard.setWindowTitle("Первый запуск")
+        wizard.addPage(FirstRunPage(self))
+        wizard.exec()
+
+    def closeEvent(self, event) -> None:
+        self.service.stop()
+        self.db.close()
+        super().closeEvent(event)
+
+
+def build_app() -> tuple[QApplication, MainWindow]:
+    app = QApplication.instance() or QApplication([])
+    app.setApplicationName(config.APP_NAME)
+    app.setStyle("Fusion")
+
+    window = MainWindow()
+
+    return app, window
