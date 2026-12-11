@@ -1,10 +1,10 @@
 # Секреты и локальное окружение
 .env
 *.local
+test_photos
 
 # Данные и бэкапы (дампы содержат реальные ФИО студентов)
 backups/
-tests/_junit.xml
 
 # Python
 __pycache__/
@@ -17,10 +17,6 @@ venv/
 .vscode/
 .idea/
 .DS_Store
-Thumbs.db
-
-# Alembic
-alembic/versions/__pycache__/
 
 # Временные рабочие файлы и логи прогонов (_probe.py, _q.sql, _runsql.py и т.п.).
 # Слева ОБЯЗАТЕЛЬНО / - без якоря паттерн матчит на любом уровне и глушит
@@ -33,4 +29,3 @@ alembic/versions/__pycache__/
 /pull.log
 /manifest.txt
 
-/test_photos
