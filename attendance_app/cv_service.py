@@ -17,6 +17,7 @@ import cv2
 import numpy as np
 
 from . import config, lessons, names
+from .db import Database
 
 
 @dataclass
@@ -196,12 +197,22 @@ class RecognitionService:
         self.recognition_enabled = bool(db.get_setting("recognition_enabled", True))
         self.auto_mark = bool(db.get_setting("auto_mark", True))
 
+        # Активный журнал: в него пишет камера. Берётся из настроек, чтобы после
+        # перезапуска преподаватель попал в ту же дисциплину.
+        self._journal_id: int | None = db.get_setting("active_journal_id")
+        self._journal_title: str = ""
+        self._journal_group: str | None = None
+        self._no_journal_warned = False
+        self._other_group: set[int] = set()
+
         self.camera_index = int(db.get_setting("camera_index", config.DEFAULT_CAMERA_INDEX))
 
         self._thread: threading.Thread | None = None
         self._stop = threading.Event()
         self._lock = threading.Lock()
-        self._marked_today: set[int] = set()
+        # Ключ (journal_id, student_id): один студент отмечается отдельно в
+        # каждом журнале своей группы, иначе второй журнал той же группы был бы пуст.
+        self._marked_today: set[tuple[int, int]] = set()
         self._cached: list[dict] = []
         self._last_recognition = 0.0
         self._fps = 0.0
@@ -371,29 +382,71 @@ class RecognitionService:
 
     @property
     def marked_count(self) -> int:
-        """Сколько студентов отмечено автоматикой с начала дня."""
+        """Сколько студентов отмечено автоматикой сегодня в открытом журнале."""
 
-        return len(self._marked_today)
+        if self._journal_id is None:
+            return 0
+
+        return sum(1 for journal_id, _ in self._marked_today if journal_id == self._journal_id)
+
+    # ------------------------------------------------------------------ #
+    # Активный журнал
+    # ------------------------------------------------------------------ #
+
+    @property
+    def journal_id(self) -> int | None:
+        return self._journal_id
+
+    @property
+    def journal_title(self) -> str:
+        return self._journal_title
+
+    @property
+    def journal_group(self) -> str | None:
+        return self._journal_group
+
+    def set_journal(self, journal_id: int | None) -> bool:
+        """Переключает журнал, в который пишет камера.
+
+        Возвращает False, если журнала нет (например, его удалили), — тогда
+        отметки не пишутся вовсе, а не уходят в никуда.
+        """
+
+        row = self.db.get_journal(journal_id) if journal_id is not None else None
+
+        self._journal_id = journal_id if row is not None else None
+        self._journal_title = Database.journal_title(row) if row is not None else ""
+        self._journal_group = row["group_number"] if row is not None else None
+
+        self.db.set_setting("active_journal_id", self._journal_id)
+
+        return self._journal_id is not None
 
     def reset_daily_marks(self) -> None:
         """Сбрасывает «уже отмеченных сегодня», чтобы можно было отметить заново."""
 
         self._marked_today.clear()
+        self._other_group.clear()
+        self._no_journal_warned = False
 
     def forget_mark(self, student_id: int, day: date) -> None:
         """Журнал снял отметку — убираем студента из «уже отмеченных», иначе
         автоматика больше не поставит ему присутствия в этот день."""
 
-        if day == date.today():
-            self._marked_today.discard(student_id)
+        if day == date.today() and self._journal_id is not None:
+            self._marked_today.discard((self._journal_id, student_id))
 
     def forget_day(self, day: date) -> None:
-        if day == date.today():
-            self._marked_today.clear()
+        if day == date.today() and self._journal_id is not None:
+            self._marked_today = {
+                key for key in self._marked_today if key[0] != self._journal_id
+            }
 
     def ensure_day_fresh(self) -> None:
         if getattr(self, "_mark_day", None) != date.today():
             self._marked_today.clear()
+            self._other_group.clear()
+            self._no_journal_warned = False
             self._mark_day = date.today()
 
     # ------------------------------------------------------------------ #
@@ -656,20 +709,42 @@ class RecognitionService:
     # ------------------------------------------------------------------ #
 
     def mark_present(self, student_id: int) -> bool:
-        """Пишет «присутствовал/опоздал» с временем прихода. Повтор — no-op."""
+        """Пишет «присутствовал/опоздал» в открытый журнал. Повтор — no-op."""
 
-        if student_id in self._marked_today:
+        journal_id = self._journal_id
+
+        if journal_id is None:
+            # Отметка без журнала не имеет смысла: непонятно, по какой дисциплине
+            # пришёл студент. Молча писать в первый попавшийся — хуже.
+            self._warn_no_journal()
+            return False
+
+        key = (journal_id, student_id)
+
+        if key in self._marked_today:
             return False
 
         moment = datetime.now()
         today = moment.date()
 
         db = self.write_db or self.db
-        existing = db.get_mark(student_id, today)
+
+        group = db.student_group(student_id)
+
+        if self._journal_group is not None and names.group_key(group) != names.group_key(
+            self._journal_group
+        ):
+            # Узнавание работает по всей базе, а журнал — только своей группы.
+            # Сравнение регистронезависимое: SQLite lower()/NOCASE складывают
+            # только ASCII, а номера групп у нас кириллицей.
+            self._skip_other_group(student_id, group)
+            return False
+
+        existing = db.get_mark(journal_id, student_id, today)
 
         # Уже отмеченный вручную студент не перезаписывается автоматикой.
         if existing is not None and existing["manual"]:
-            self._marked_today.add(student_id)
+            self._marked_today.add(key)
             return False
 
         status = lessons.status_for_arrival(moment)
@@ -680,14 +755,16 @@ class RecognitionService:
             arrival = existing["arrival_time"]
             status = existing["status"] if status == config.STATUS_PRESENT else status
 
-        db.mark(student_id, today, status, arrival, manual=False)
-        self._marked_today.add(student_id)
+        db.mark(journal_id, student_id, today, status, arrival, manual=False)
+        self._marked_today.add(key)
 
         if self.on_event:
             who = self.index.display_name(student_id) if self.index else f"#{student_id}"
             lesson = lessons.current_lesson(moment)
             self.on_event(
                 {
+                    "journal_id": journal_id,
+                    "journal": self._journal_title,
                     "student_id": student_id,
                     "name": who,
                     "status": status,
@@ -697,6 +774,27 @@ class RecognitionService:
             )
 
         return True
+
+    def _warn_no_journal(self) -> None:
+        if self._no_journal_warned:
+            return
+
+        self._no_journal_warned = True
+        self._status("Журнал не выбран — отметки не пишутся. Выберите журнал на вкладке «Журнал».")
+
+    def _skip_other_group(self, student_id: int, group: str | None) -> None:
+        """Сообщаем об узнавании вне журнала один раз на человека."""
+
+        if student_id in self._other_group:
+            return
+
+        self._other_group.add(student_id)
+
+        who = self.index.display_name(student_id) if self.index else f"#{student_id}"
+        self._status(
+            f"{who} — группа {group or '?'}, а журнал «{self._journal_title}» для "
+            f"{self._journal_group or '?'}: отметка не поставлена"
+        )
 
     def _status(self, message: str) -> None:
         if self.on_status:

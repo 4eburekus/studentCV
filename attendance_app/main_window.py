@@ -43,11 +43,13 @@ class FirstRunPage(QWizardPage):
         layout.addWidget(
             QLabel(
                 "1. Импортируйте список студентов (колонки «ФИО» и «группа»).\n"
-                "2. Положите фотографии лиц в папку "
+                "2. Создайте журнал: дисциплина + группа. Отметки и даты\n"
+                "   принадлежат журналу, у одной группы их может быть несколько.\n"
+                "3. Положите фотографии лиц в папку "
                 f"{config.PHOTOS_DIR}\n"
                 "   Имя файла должно совпадать с ФИО студента.\n"
-                "3. Нажмите «Загрузить эталоны» — приложение посчитает эмбеддинги один раз.\n"
-                "4. Включите камеру на вкладке «Камера»."
+                "4. Нажмите «Загрузить эталоны» — приложение посчитает эмбеддинги один раз.\n"
+                "5. Включите камеру: отметки пойдут в выбранный журнал."
             )
         )
 
@@ -119,10 +121,6 @@ class MainWindow(QMainWindow):
         self.tabs.addTab(self.camera, "Камера")
         self.tabs.addTab(self.students, "Студенты")
 
-        self.status_label = QLabel("Готово")
-        self.statusBar().addPermanentWidget(self.status_label)
-        self.statusBar().showMessage("Выберите вкладку")
-
         # Кадры идут из потока камеры; в GUI трогаем виджеты только через сигнал.
         self._pending_frames: list = []
         self._pending_events: list = []
@@ -133,6 +131,10 @@ class MainWindow(QMainWindow):
 
         # Меню обращается к вкладкам, поэтому строится после них.
         self._build_menu()
+
+        # Сервис помнит журнал из настроек, вкладка — свой выбор; приводим к
+        # одному, иначе камера пишет не туда, что открыто на экране.
+        self.journal.bind_service_journal()
 
         # Мастер запускаем по таймеру: exec() внутри __init__ заблокировал бы
         # отрисовку, и пользователь увидел бы пустое серое окно.
@@ -173,11 +175,14 @@ class MainWindow(QMainWindow):
             self,
             "Как пользоваться",
             "Журнал — таблица: строки студенты, столбцы даты, значения + / О / -.\n"
-            "Двойной клик по ячейке ставит отметку вручную.\n\n"
-            "Камера — отдельная вкладка. Флажок «Распознавание включено» выключает\n"
-            "узнавание, не выключая саму камеру: лица видны, но журнал не меняется.\n\n"
+            "Над таблицой выбирается журнал (дисциплина + группа), рядом — кнопки\n"
+            "создать, переименовать и удалить. Двойной клик по ячейке — правка.\n\n"
+            "Камера — отдельная вкладка. Над видео видно, в какой журнал идут\n"
+            "отметки. Флажок «Распознавание включено» выключает узнавание, не\n"
+            "выключая камеру: лица видны, но журнал не меняется.\n\n"
             "Студенты — импорт csv/xls/xlsx и состояние эталонов.\n\n"
-            "Файл → Выгрузить журнал — xlsx, csv или pdf со временем прибытия.",
+            "Файл → Выгрузить журнал — xlsx, csv или pdf по открытому журналу;\n"
+            "время прибытия — одним файлом по всем журналам.",
         )
 
     # ------------------------------------------------------------------ #
@@ -265,10 +270,21 @@ class MainWindow(QMainWindow):
     # ------------------------------------------------------------------ #
 
     def export_journal(self) -> None:
+        journal_id = self.journal.journal_id
+
+        if journal_id is None:
+            QMessageBox.information(
+                self, "Выгрузка", "Сначала создайте журнал на вкладке «Журнал»."
+            )
+            return
+
+        row = self.db.get_journal(journal_id)
+        stem = import_export.safe_filename(f"{row['subject']}_{row['group_number']}")
+
         path, chosen = QFileDialog.getSaveFileName(
             self,
-            "Выгрузить журнал",
-            str(config.EXPORT_DIR / f"attendance_{date.today():%Y-%m-%d}.xlsx"),
+            f"Выгрузить журнал: {self.db.journal_title(row)}",
+            str(config.EXPORT_DIR / f"{stem}_{date.today():%Y-%m-%d}.xlsx"),
             "Excel (*.xlsx);;CSV (*.csv);;PDF (*.pdf);;Старый Excel (*.xls)",
         )
 
@@ -283,13 +299,11 @@ class MainWindow(QMainWindow):
                 "Старый Excel (*.xls)": ".xls",
             }.get(chosen, ".xlsx")
 
-        group = self.journal.group_box.currentData()
-
         try:
             report = import_export.export_journal(
                 self.db,
                 path,
-                group_number=group,
+                journal_id,
                 since=self.journal.since.date().toPython(),
                 until=self.journal.until.date().toPython(),
             )
@@ -312,7 +326,11 @@ class MainWindow(QMainWindow):
             self._open_in_explorer(report["path"].parent)
 
     def export_arrivals(self) -> None:
-        """Плоская таблица «время прибытия» — требование выгрузки по приходу."""
+        """Плоская таблица «время прибытия» — требование выгрузки по приходу.
+
+        По умолчанию выгружает все журналы с отметками: отчёт по приходу обычно
+        сдают сразу по всем дисциплинам, а не файлом на каждую.
+        """
 
         path, _ = QFileDialog.getSaveFileName(
             self,
@@ -324,7 +342,24 @@ class MainWindow(QMainWindow):
         if not path:
             return
 
-        header, rows = import_export.arrival_report(self.db, group_number=self.journal.group_box.currentData())
+        answer = QMessageBox.question(
+            self,
+            "Объём выгрузки",
+            "Выгрузить только открытый журнал или все журналы сразу?",
+            QMessageBox.StandardButton.Yes | QMessageBox.StandardButton.No
+            | QMessageBox.StandardButton.Cancel,
+        )
+
+        if answer == QMessageBox.StandardButton.Cancel:
+            return
+
+        journal_id = (
+            self.journal.journal_id
+            if answer == QMessageBox.StandardButton.Yes
+            else None
+        )
+
+        header, rows = import_export.arrival_report(self.db, journal_id=journal_id)
 
         if not rows:
             QMessageBox.information(self, "Выгрузка", "Нет ни одной отметки за период.")

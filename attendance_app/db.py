@@ -1,20 +1,24 @@
 """Хранение данных: SQLite в одном файле.
 
-Схема намеренно плоская: студенты, эталоны лиц, журнал на (студент, дата) и
-таблица настроек. Эмбеддинги лежат BLOB-ом (float32), чтобы не тянуть numpy-
-файлы и не пересчитывать их при каждом запуске.
+Журнал — отдельная сущность: пара (дисциплина, группа). Отметки и даты
+занятий принадлежат журналу, а не студенту и не календарю вообще, поэтому
+одна группа может вести сколько угодно дисциплин независимо.
+
+Эмбеддинги лежат BLOB-ом (float32), чтобы не пересчитывать их при каждом
+запуске.
 """
 
 from __future__ import annotations
 
 import json
+import shutil
 import sqlite3
 from datetime import date, datetime
 from pathlib import Path
 
 import numpy as np
 
-from . import config
+from . import config, names
 
 SCHEMA = """
 CREATE TABLE IF NOT EXISTS students (
@@ -35,20 +39,31 @@ CREATE TABLE IF NOT EXISTS references_ (
     UNIQUE (student_id, file_name)
 );
 
+CREATE TABLE IF NOT EXISTS journals (
+    id           INTEGER PRIMARY KEY AUTOINCREMENT,
+    subject      TEXT NOT NULL,
+    group_number TEXT NOT NULL,
+    created_at   TEXT NOT NULL,
+    UNIQUE (subject, group_number)
+);
+
 CREATE TABLE IF NOT EXISTS attendance (
     id           INTEGER PRIMARY KEY AUTOINCREMENT,
+    journal_id   INTEGER NOT NULL REFERENCES journals (id) ON DELETE CASCADE,
     student_id   INTEGER NOT NULL REFERENCES students (id) ON DELETE CASCADE,
     lesson_date  TEXT NOT NULL,
     status       TEXT NOT NULL,
     arrival_time TEXT,
     manual       INTEGER NOT NULL DEFAULT 0,
     updated_at   TEXT NOT NULL,
-    UNIQUE (student_id, lesson_date)
+    UNIQUE (journal_id, student_id, lesson_date)
 );
 
 CREATE TABLE IF NOT EXISTS lesson_days (
-    lesson_date TEXT PRIMARY KEY,
-    created_at  TEXT NOT NULL
+    journal_id  INTEGER NOT NULL REFERENCES journals (id) ON DELETE CASCADE,
+    lesson_date TEXT NOT NULL,
+    created_at  TEXT NOT NULL,
+    PRIMARY KEY (journal_id, lesson_date)
 );
 
 CREATE TABLE IF NOT EXISTS settings (
@@ -56,9 +71,13 @@ CREATE TABLE IF NOT EXISTS settings (
     value TEXT NOT NULL
 );
 
-CREATE INDEX IF NOT EXISTS idx_attendance_date ON attendance (lesson_date);
+CREATE INDEX IF NOT EXISTS idx_attendance_journal ON attendance (journal_id, lesson_date);
 CREATE INDEX IF NOT EXISTS idx_references_student ON references_ (student_id);
+CREATE INDEX IF NOT EXISTS idx_journals_group ON journals (group_number);
 """
+
+# Колонка, появление которой означает «схема уже с журналами».
+_MARKER_COLUMN = "journal_id"
 
 
 class Database:
@@ -76,6 +95,7 @@ class Database:
         if shared is None:
             # WAL нужен, чтобы поток камеры писал журнал, не блокируя чтение GUI.
             self.conn.execute("PRAGMA journal_mode = WAL")
+            self._migrate()
             self.conn.executescript(SCHEMA)
 
         self.conn.commit()
@@ -87,6 +107,48 @@ class Database:
 
     def close(self) -> None:
         self.conn.close()
+
+    # ------------------------------------------------------------------ #
+    # Миграция со схемы «один журнал на всех»
+    # ------------------------------------------------------------------ #
+
+    def _migrate(self) -> None:
+        """Готовит базу к журналу как сущности.
+
+        Старая `attendance` имела UNIQUE(student_id, lesson_date): снять это
+        ограничение ALTER TABLE нельзя, поэтому таблица пересоздаётся. Отметки
+        и даты при этом обнуляются — они не были привязаны к дисциплине, и
+        придумывать за пользователя, в какой журнал их положить, хуже, чем
+        честно их снять. Перед удалением делаем резервную копию файла.
+        """
+
+        columns = {
+            row["name"]
+            for row in self.conn.execute("PRAGMA table_info(attendance)").fetchall()
+        }
+
+        if not columns or _MARKER_COLUMN in columns:
+            # Таблицы ещё нет (чистая база) или схема уже новая.
+            return
+
+        self._backup("pre_journals")
+
+        self.conn.execute("DROP TABLE IF EXISTS attendance")
+        self.conn.execute("DROP TABLE IF EXISTS lesson_days")
+        self.conn.commit()
+
+    def _backup(self, tag: str) -> Path | None:
+        """Копия файла базы рядом с ним же — чтобы миграцию можно было откатить."""
+
+        try:
+            stamp = datetime.now().strftime("%Y%m%d_%H%M%S")
+            target = self.path.with_name(f"{self.path.stem}.{tag}_{stamp}.db")
+            self.conn.commit()
+            shutil.copy2(self.path, target)
+            return target
+        except OSError:
+            # Копия — страховка, а не условие работы: без неё не отказываемся.
+            return None
 
     # ------------------------------------------------------------------ #
     # Настройки
@@ -114,6 +176,150 @@ class Database:
         self.conn.commit()
 
     # ------------------------------------------------------------------ #
+    # Журналы (дисциплина + группа)
+    # ------------------------------------------------------------------ #
+
+    def add_journal(self, subject: str, group_number: str) -> int | None:
+        """Создаёт журнал. None, если такая пара (дисциплина, группа) уже есть."""
+
+        subject = (subject or "").strip()
+        group_number = self.canonical_group(group_number)
+
+        if not subject or not group_number:
+            raise ValueError("Нужно указать и дисциплину, и группу")
+
+        try:
+            cursor = self.conn.execute(
+                "INSERT INTO journals (subject, group_number, created_at) VALUES (?, ?, ?)",
+                (subject, group_number, _now()),
+            )
+        except sqlite3.IntegrityError:
+            return None
+
+        self.conn.commit()
+        return int(cursor.lastrowid)
+
+    def canonical_group(self, group_number: str) -> str:
+        """Написание группы, как оно записано у студентов.
+
+        Сравнение групп в SQL не работает для кириллицы: NOCASE и lower()
+        складывают только ASCII, поэтому «ис-21» и «ИС-21» были бы разными
+        группами, и журнал показал бы пустой список. Приводим написание к тому,
+        что уже лежит в справочнике студентов, если совпадает без учёта регистра.
+        """
+
+        cleaned = names.clean_group(group_number)
+        wanted = names.group_key(cleaned)
+
+        if not wanted:
+            return cleaned
+
+        for row in self.conn.execute("SELECT DISTINCT group_number FROM students").fetchall():
+            if names.group_key(row["group_number"]) == wanted:
+                return row["group_number"]
+
+        return cleaned
+
+    def rename_journal(self, journal_id: int, subject: str, group_number: str) -> bool:
+        """False, если новая пара уже занята другим журналом.
+
+        Смена группы отдельно не предлагается: у журнала свой набор дат, а
+        студенты берутся по группе, поэтому перенос журнала между группами
+        сделал бы существующие отметки висячими на чужих людях.
+        """
+
+        subject = (subject or "").strip()
+        group_number = self.canonical_group(group_number)
+
+        if not subject or not group_number:
+            raise ValueError("Нужно указать и дисциплину, и группу")
+
+        try:
+            self.conn.execute(
+                "UPDATE journals SET subject = ?, group_number = ? WHERE id = ?",
+                (subject, group_number, journal_id),
+            )
+        except sqlite3.IntegrityError:
+            self.conn.rollback()
+            return False
+
+        self.conn.commit()
+        return True
+
+    def delete_journal(self, journal_id: int) -> dict:
+        """Удаляет журнал вместе с его датами и отметками. Студенты остаются."""
+
+        marks = self.conn.execute(
+            "SELECT COUNT(*) AS n FROM attendance WHERE journal_id = ?", (journal_id,)
+        ).fetchone()["n"]
+        days = self.conn.execute(
+            "SELECT COUNT(*) AS n FROM lesson_days WHERE journal_id = ?", (journal_id,)
+        ).fetchone()["n"]
+
+        self.conn.execute("DELETE FROM journals WHERE id = ?", (journal_id,))
+        self.conn.commit()
+
+        return {"marks": marks, "days": days}
+
+    def get_journal(self, journal_id: int | None) -> sqlite3.Row | None:
+        """Один журнал. Поля совпадают с journals(), включая счётчики.
+
+        Иначе вызывающий код, написанный под journals(), падает на row['mark_count']
+        при чтении через get_journal() — различие двух методов заметит только в рантайме.
+        """
+
+        if journal_id is None:
+            return None
+
+        return self.conn.execute(
+            "SELECT j.*, "
+            "       (SELECT COUNT(*) FROM lesson_days d WHERE d.journal_id = j.id) AS day_count, "
+            "       (SELECT COUNT(*) FROM attendance a WHERE a.journal_id = j.id) AS mark_count, "
+            "       (SELECT COUNT(*) FROM students s WHERE s.group_number = j.group_number) AS student_count "
+            "FROM journals j WHERE j.id = ?",
+            (journal_id,),
+        ).fetchone()
+
+    def journal_by_name(self, subject: str, group_number: str) -> sqlite3.Row | None:
+        return self.conn.execute(
+            "SELECT * FROM journals WHERE subject = ? AND group_number = ?",
+            (subject.strip(), self.canonical_group(group_number)),
+        ).fetchone()
+
+    def journals(self, group_number: str | None = None) -> list[sqlite3.Row]:
+        """Журналы со счётчиками: список для выпадающего фильтра."""
+
+        sql = (
+            "SELECT j.id, j.subject, j.group_number, "
+            "       (SELECT COUNT(*) FROM lesson_days d WHERE d.journal_id = j.id) AS day_count, "
+            "       (SELECT COUNT(*) FROM attendance a WHERE a.journal_id = j.id) AS mark_count, "
+            "       (SELECT COUNT(*) FROM students s WHERE s.group_number = j.group_number) AS student_count "
+            "FROM journals j "
+        )
+        params: list = []
+
+        if group_number:
+            sql += "WHERE j.group_number = ? "
+            params.append(group_number)
+
+        sql += "ORDER BY j.group_number, j.subject"
+
+        return self.conn.execute(sql, params).fetchall()
+
+    def journal_groups(self) -> list[str]:
+        """Группы, для которых уже есть журналы (для фильтра списка)."""
+
+        rows = self.conn.execute(
+            "SELECT DISTINCT group_number FROM journals ORDER BY group_number"
+        ).fetchall()
+
+        return [row["group_number"] for row in rows]
+
+    @staticmethod
+    def journal_title(row) -> str:
+        return f"{row['subject']} — {row['group_number']}"
+
+    # ------------------------------------------------------------------ #
     # Студенты
     # ------------------------------------------------------------------ #
 
@@ -124,7 +330,7 @@ class Database:
             cursor = self.conn.execute(
                 "INSERT INTO students (group_number, full_name, created_at) "
                 "VALUES (?, ?, ?)",
-                (group_number, full_name, _now()),
+                (names.clean_group(group_number), full_name, _now()),
             )
         except sqlite3.IntegrityError:
             return None
@@ -136,7 +342,7 @@ class Database:
         try:
             self.conn.execute(
                 "UPDATE students SET group_number = ?, full_name = ? WHERE id = ?",
-                (group_number, full_name, student_id),
+                (names.clean_group(group_number), full_name, student_id),
             )
         except sqlite3.IntegrityError:
             self.conn.rollback()
@@ -186,6 +392,23 @@ class Database:
             "SELECT * FROM students WHERE full_name = ? AND group_number = ?",
             (full_name, group_number),
         ).fetchone()
+
+    def students_of_journal(self, journal_id: int) -> list[sqlite3.Row]:
+        """Студенты группы, для которой заведён журнал."""
+
+        journal = self.get_journal(journal_id)
+
+        if journal is None:
+            return []
+
+        return self.students(group_number=journal["group_number"])
+
+    def student_group(self, student_id: int) -> str | None:
+        row = self.conn.execute(
+            "SELECT group_number FROM students WHERE id = ?", (student_id,)
+        ).fetchone()
+
+        return row["group_number"] if row else None
 
     # ------------------------------------------------------------------ #
     # Эталоны лиц
@@ -260,11 +483,12 @@ class Database:
         ).fetchone()["n"]
 
     # ------------------------------------------------------------------ #
-    # Журнал
+    # Отметки журнала
     # ------------------------------------------------------------------ #
 
     def mark(
         self,
+        journal_id: int,
         student_id: int,
         lesson_date: date,
         status: str,
@@ -272,7 +496,7 @@ class Database:
         manual: bool = False,
         keep_time: bool = False,
     ) -> None:
-        """Ставит отметку на (студент, дата).
+        """Ставит отметку на (журнал, студент, дата).
 
         keep_time нужен для ручной правки статуса: если время не указано,
         оставшееся в записи значение не затирается.
@@ -281,13 +505,14 @@ class Database:
         if keep_time and arrival_time is None:
             self.conn.execute(
                 "INSERT INTO attendance "
-                "    (student_id, lesson_date, status, arrival_time, manual, updated_at) "
-                "VALUES (?, ?, ?, NULL, ?, ?) "
-                "ON CONFLICT (student_id, lesson_date) DO UPDATE SET "
+                "    (journal_id, student_id, lesson_date, status, arrival_time, manual, updated_at) "
+                "VALUES (?, ?, ?, ?, NULL, ?, ?) "
+                "ON CONFLICT (journal_id, student_id, lesson_date) DO UPDATE SET "
                 "    status = excluded.status, "
                 "    manual = excluded.manual, "
                 "    updated_at = excluded.updated_at",
                 (
+                    journal_id,
                     student_id,
                     lesson_date.isoformat(),
                     status,
@@ -298,14 +523,15 @@ class Database:
         else:
             self.conn.execute(
                 "INSERT INTO attendance "
-                "    (student_id, lesson_date, status, arrival_time, manual, updated_at) "
-                "VALUES (?, ?, ?, ?, ?, ?) "
-                "ON CONFLICT (student_id, lesson_date) DO UPDATE SET "
+                "    (journal_id, student_id, lesson_date, status, arrival_time, manual, updated_at) "
+                "VALUES (?, ?, ?, ?, ?, ?, ?) "
+                "ON CONFLICT (journal_id, student_id, lesson_date) DO UPDATE SET "
                 "    status = excluded.status, "
                 "    arrival_time = excluded.arrival_time, "
                 "    manual = excluded.manual, "
                 "    updated_at = excluded.updated_at",
                 (
+                    journal_id,
                     student_id,
                     lesson_date.isoformat(),
                     status,
@@ -317,40 +543,43 @@ class Database:
 
         self.conn.commit()
 
-    def get_mark(self, student_id: int, lesson_date: date) -> sqlite3.Row | None:
+    def get_mark(
+        self, journal_id: int, student_id: int, lesson_date: date
+    ) -> sqlite3.Row | None:
         return self.conn.execute(
-            "SELECT * FROM attendance WHERE student_id = ? AND lesson_date = ?",
-            (student_id, lesson_date.isoformat()),
+            "SELECT * FROM attendance WHERE journal_id = ? AND student_id = ? AND lesson_date = ?",
+            (journal_id, student_id, lesson_date.isoformat()),
         ).fetchone()
 
-    def delete_mark(self, student_id: int, lesson_date: date) -> None:
+    def delete_mark(self, journal_id: int, student_id: int, lesson_date: date) -> None:
         self.conn.execute(
-            "DELETE FROM attendance WHERE student_id = ? AND lesson_date = ?",
-            (student_id, lesson_date.isoformat()),
+            "DELETE FROM attendance WHERE journal_id = ? AND student_id = ? AND lesson_date = ?",
+            (journal_id, student_id, lesson_date.isoformat()),
         )
         self.conn.commit()
 
     def journal(
         self,
-        group_number: str | None = None,
+        journal_id: int,
         since: date | None = None,
         until: date | None = None,
     ) -> tuple[list[sqlite3.Row], list[date], dict[tuple[int, str], sqlite3.Row]]:
-        """Возвращает студентов, даты столбцов и ячейки журнала.
+        """Студенты, даты столбцов и ячейки одного журнала.
 
         Столбцы — добавленные дни занятий плюс даты, по которым уже есть
         записи (иначе отметка осталась бы невидимой). День, когда не пришёл
         никто, при этом никуда не пропадает: он добавлен как дата занятия.
         """
 
-        students = self.students(group_number=group_number)
+        journal = self.get_journal(journal_id)
 
-        params: list = []
-        conditions = []
+        if journal is None:
+            return [], [], {}
 
-        if group_number:
-            conditions.append("s.group_number = ?")
-            params.append(group_number)
+        students = self.students(group_number=journal["group_number"])
+
+        params = [journal_id]
+        conditions = ["a.journal_id = ?"]
 
         if since:
             conditions.append("a.lesson_date >= ?")
@@ -360,10 +589,10 @@ class Database:
             conditions.append("a.lesson_date <= ?")
             params.append(until.isoformat())
 
-        where = ("WHERE " + " AND ".join(conditions) + " ") if conditions else ""
+        where = "WHERE " + " AND ".join(conditions)
 
         rows = self.conn.execute(
-            f"SELECT a.* FROM attendance a JOIN students s ON s.id = a.student_id {where}",
+            f"SELECT a.* FROM attendance a {where}",
             params,
         ).fetchall()
 
@@ -373,7 +602,9 @@ class Database:
         for row in rows:
             cells[(row["student_id"], row["lesson_date"])] = row
 
-        for row in self.conn.execute("SELECT lesson_date FROM lesson_days").fetchall():
+        for row in self.conn.execute(
+            "SELECT lesson_date FROM lesson_days WHERE journal_id = ?", (journal_id,)
+        ).fetchall():
             days.add(row["lesson_date"])
 
         ordered = sorted(date.fromisoformat(item) for item in days)
@@ -387,16 +618,16 @@ class Database:
         return students, ordered, cells
 
     # ------------------------------------------------------------------ #
-    # Даты занятий (столбцы журнала)
+    # Даты занятий (столбцы конкретного журнала)
     # ------------------------------------------------------------------ #
 
-    def add_day(self, lesson_date: date) -> bool:
-        """True, если дата добавлена, False — если она уже была."""
+    def add_day(self, journal_id: int, lesson_date: date) -> bool:
+        """True, если дата добавлена, False — если в этом журнале она уже есть."""
 
         try:
             self.conn.execute(
-                "INSERT INTO lesson_days (lesson_date, created_at) VALUES (?, ?)",
-                (lesson_date.isoformat(), _now()),
+                "INSERT INTO lesson_days (journal_id, lesson_date, created_at) VALUES (?, ?, ?)",
+                (journal_id, lesson_date.isoformat(), _now()),
             )
         except sqlite3.IntegrityError:
             return False
@@ -404,35 +635,49 @@ class Database:
         self.conn.commit()
         return True
 
-    def remove_day(self, lesson_date: date) -> int:
-        """Убирает дату и все отметки по ней. Возвращает число удалённых отметок."""
+    def remove_day(self, journal_id: int, lesson_date: date) -> int:
+        """Убирает дату и отметки по ней в этом журнале. Возвращает их число."""
 
         cursor = self.conn.execute(
-            "DELETE FROM attendance WHERE lesson_date = ?", (lesson_date.isoformat(),)
+            "DELETE FROM attendance WHERE journal_id = ? AND lesson_date = ?",
+            (journal_id, lesson_date.isoformat()),
         )
         removed = cursor.rowcount
 
-        self.conn.execute("DELETE FROM lesson_days WHERE lesson_date = ?", (lesson_date.isoformat(),))
+        self.conn.execute(
+            "DELETE FROM lesson_days WHERE journal_id = ? AND lesson_date = ?",
+            (journal_id, lesson_date.isoformat()),
+        )
         self.conn.commit()
 
         return removed
 
-    def registered_days(self) -> list[date]:
+    def registered_days(self, journal_id: int) -> list[date]:
         rows = self.conn.execute(
-            "SELECT lesson_date FROM lesson_days ORDER BY lesson_date"
+            "SELECT lesson_date FROM lesson_days WHERE journal_id = ? ORDER BY lesson_date",
+            (journal_id,),
         ).fetchall()
 
         return [date.fromisoformat(row["lesson_date"]) for row in rows]
 
-    def dates_with_records(self) -> list[date]:
+    def dates_with_records(self, journal_id: int) -> list[date]:
         rows = self.conn.execute(
-            "SELECT DISTINCT lesson_date FROM attendance ORDER BY lesson_date"
+            "SELECT DISTINCT lesson_date FROM attendance WHERE journal_id = ? ORDER BY lesson_date",
+            (journal_id,),
         ).fetchall()
 
         return [date.fromisoformat(row["lesson_date"]) for row in rows]
 
-    def record_count(self) -> int:
-        return self.conn.execute("SELECT COUNT(*) AS n FROM attendance").fetchone()["n"]
+    def record_count(self, journal_id: int | None = None) -> int:
+        if journal_id is None:
+            return self.conn.execute("SELECT COUNT(*) AS n FROM attendance").fetchone()["n"]
+
+        return self.conn.execute(
+            "SELECT COUNT(*) AS n FROM attendance WHERE journal_id = ?", (journal_id,)
+        ).fetchone()["n"]
+
+    def journal_count(self) -> int:
+        return self.conn.execute("SELECT COUNT(*) AS n FROM journals").fetchone()["n"]
 
 
 def _now() -> str:

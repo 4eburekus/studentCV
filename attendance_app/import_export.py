@@ -24,6 +24,23 @@ GROUP_COLUMNS = ("групп", "группа", "group")
 DATE_RE = re.compile(r"^\d{4}-\d{2}-\d{2}$")
 
 
+# Символы, запрещённые в именах файлов Windows.
+UNSAFE = re.compile(r'[<>:"/\\|?*\x00-\x1f]')
+
+
+def safe_filename(value: str, limit: int = 80) -> str:
+    """Имя файла из названия дисциплины: «Мат. анализ/2» -> «Мат. анализ_2».
+
+    Название задаёт пользователь, и в нём легко встречаются слэш или двоеточие,
+    из-за которых сохранение файла падает уже после выбора папки.
+    """
+
+    cleaned = UNSAFE.sub("_", str(value or "")).strip().strip(".")
+    cleaned = re.sub(r"\s+", " ", cleaned)
+
+    return (cleaned[:limit].rstrip(" ._")) or "journal"
+
+
 @dataclass
 class StudentRow:
     full_name: str
@@ -195,8 +212,8 @@ def import_students(path: str | Path) -> ImportResult:
 # --------------------------------------------------------------------------- #
 
 
-def _journal_matrix(db, group_number: str | None, since: date | None, until: date | None):
-    students, dates, cells = db.journal(group_number=group_number, since=since, until=until)
+def _journal_matrix(db, journal_id: int, since: date | None, until: date | None):
+    students, dates, cells = db.journal(journal_id, since=since, until=until)
 
     header = ["Группа", "ФИО"] + [item.strftime("%d.%m.%Y") for item in dates]
     rows: list[list[str]] = []
@@ -263,6 +280,62 @@ def export_xlsx(path: Path, header: list[str], rows: list[list[str]]) -> None:
     workbook.save(path)
 
 
+def _column_widths(painter, header: list[str], rows: list[list[str]], total: int) -> list[int]:
+    """Ширины колонок по содержимому, вписанные в ширину страницы.
+
+    Считаем естественную ширину каждой колонки (самая длинная строка),
+    ограничиваем снизу и сверху и масштабируем так, чтобы сумма давала ровно
+    total. Иначе колонки едут внахлёст: раньше для всех колонок применялся один
+    шаг, а для двух первых — другой.
+    """
+
+    from PySide6.QtGui import QFontMetrics
+
+    metrics = QFontMetrics(painter.font())
+    pad = 14
+    minimum = 30
+    maximum = max(minimum, int(total * 0.26))
+
+    wanted = []
+
+    for index in range(len(header)):
+        texts = [header[index]] + [row[index] for row in rows if index < len(row)]
+        widest = max((metrics.horizontalAdvance(text or "") for text in texts), default=0)
+        wanted.append(min(maximum, max(minimum, widest + pad)))
+
+    if not wanted:
+        return []
+
+    scale = total / sum(wanted)
+    widths = [max(minimum, int(value * scale)) for value in wanted]
+
+    # Округление может дать переполнение на пару пикселей — срезаем по последней колонке.
+    overflow = sum(widths) - total
+
+    if overflow > 0:
+        widest_index = max(range(len(widths)), key=lambda i: widths[i])
+        widths[widest_index] = max(minimum, widths[widest_index] - overflow)
+
+    return widths
+
+
+def _elide(painter, text: str, width: float) -> str:
+    """Обрезка по ширине колонки с многоточием вместо переноса на соседнюю."""
+
+    from PySide6.QtCore import Qt
+    from PySide6.QtGui import QFontMetrics
+
+    if not text:
+        return ""
+
+    metrics = QFontMetrics(painter.font())
+
+    if metrics.horizontalAdvance(text) <= width:
+        return text
+
+    return metrics.elidedText(text, Qt.TextElideMode.ElideRight, int(width))
+
+
 def export_pdf(path: Path, title: str, header: list[str], rows: list[list[str]]) -> None:
     """PDF рисует Qt: системные шрифты дают кириллицу без отдельного пакета."""
 
@@ -295,25 +368,40 @@ def export_pdf(path: Path, title: str, header: list[str], rows: list[list[str]])
     bold = QFont("Segoe UI", 8, QFont.Weight.Bold)
     title_font = QFont("Segoe UI", 12, QFont.Weight.Bold)
 
-    # Две первые колонки (группа, ФИО) шире остальных с их "+"/"-".
-    label_width = max(60, int(width * 0.16))
-    cell_width = max(26, (width - 2 * margin - 2 * label_width) // max(1, len(header) - 2))
+    # Ширины считаются по содержимому, а не «две широкие + остальные узкие»:
+    # журнал (группа, ФИО, N дат) и отчёт прибытий (7 текстовых колонок)
+    # устроены по-разному, а общий шаг координат их перекрывал.
+    # Шрифт ставим ДО расчёта: QFontMetrics берётся из painter.font(), и без
+    # этого ширины считались бы для системного 12pt, а рисовались 8pt.
+    painter.setFont(body)
+    columns = _column_widths(painter, header, rows, width - 2 * margin)
+    offsets = [margin]
+
+    for value in columns[:-1]:
+        offsets.append(offsets[-1] + value)
 
     center = Qt.AlignmentFlag.AlignVCenter | Qt.AlignmentFlag.AlignHCenter
     left = Qt.AlignmentFlag.AlignVCenter | Qt.AlignmentFlag.AlignLeft
 
-    def draw_header(y: int) -> int:
-        painter.setFont(bold)
+    def draw_row(y: int, values: list[str], is_header: bool) -> int:
+        painter.setFont(bold if is_header else body)
 
-        for index, text in enumerate(header):
-            x = margin + index * cell_width
+        for index, text in enumerate(values):
+            if index >= len(columns):
+                break
 
-            if index < 2:
-                x = margin + index * label_width
+            cell = QRectF(offsets[index], y, columns[index] - 4, row_height)
 
-            painter.drawText(QRectF(x, y, cell_width if index > 1 else label_width, row_height), center, text)
+            # Выравнивание по длине: короткие отметки центрируем, длинные имена
+            # прижимаем влево, иначе ФИО читается как набор разбросанных букв.
+            align = center if len(text) <= 8 else left
+
+            painter.drawText(cell, align, _elide(painter, text, cell.width()))
 
         return y + row_height
+
+    def draw_header(y: int) -> int:
+        return draw_row(y, header, is_header=True)
 
     y = margin
     painter.setFont(title_font)
@@ -332,22 +420,11 @@ def export_pdf(path: Path, title: str, header: list[str], rows: list[list[str]])
             y = margin
             y = draw_header(y)
 
-        painter.setFont(body)
-
-        for index, text in enumerate(row):
-            x = margin + index * cell_width
-            column_width = cell_width
-
-            if index < 2:
-                x = margin + index * label_width
-                column_width = label_width
-
-            painter.setPen(QPen(QColor(20, 20, 20)))
-            painter.drawText(QRectF(x, y, column_width - 4, row_height), center, text)
+        painter.setPen(QPen(QColor(20, 20, 20)))
+        y = draw_row(y, row, is_header=False)
 
         painter.setPen(pen)
-        painter.drawLine(margin, y + row_height, width - margin, y + row_height)
-        y += row_height
+        painter.drawLine(margin, y, width - margin, y)
 
     painter.end()
 
@@ -355,27 +432,32 @@ def export_pdf(path: Path, title: str, header: list[str], rows: list[list[str]])
 def export_journal(
     db,
     path: str | Path,
-    group_number: str | None = None,
+    journal_id: int,
     since: date | None = None,
     until: date | None = None,
     with_times: bool = True,
 ) -> dict:
-    """Выгружает журнал (группа, ФИО, отметки и время прибытия) в выбранный формат."""
+    """Выгружает один журнал (дисциплина, группа, отметки и время прибытия)."""
+
+    journal = db.get_journal(journal_id)
+
+    if journal is None:
+        raise ValueError(f"Журнал {journal_id} не найден")
 
     path = Path(path)
-    header, rows, students, dates, _cells = _journal_matrix(db, group_number, since, until)
+    header, rows, students, dates, _cells = _journal_matrix(db, journal_id, since, until)
 
     if not with_times:
         rows = [[cell.split(" ")[0] if " " in cell else cell for cell in row] for row in rows]
 
     suffix = path.suffix.lower()
-    title = "Журнал посещаемости"
 
-    if group_number:
-        title += f" — группа {group_number}"
+    # Дисциплина и группа в заголовке обязательны: журналов у одной группы может
+    # быть несколько, и по одному названию файла их не различить.
+    title = f"Журнал посещаемости — {journal['subject']} ({journal['group_number']})"
 
     if dates:
-        title += f" ({dates[0].strftime('%d.%m.%Y')} — {dates[-1].strftime('%d.%m.%Y')})"
+        title += f" {dates[0].strftime('%d.%m.%Y')} — {dates[-1].strftime('%d.%m.%Y')}"
 
     if suffix == ".csv":
         export_csv(path, header, rows)
@@ -390,38 +472,68 @@ def export_journal(
     else:
         raise ValueError(f"Неподдерживаемый формат выгрузки: {suffix}")
 
-    return {"path": path, "students": len(students), "dates": len(dates), "rows": len(rows)}
+    return {
+        "path": path,
+        "journal": title,
+        "students": len(students),
+        "dates": len(dates),
+        "rows": len(rows),
+    }
 
 
-def arrival_report(db, group_number: str | None = None, day: date | None = None) -> tuple[list[str], list[list[str]]]:
-    """Плоская таблица «группа, ФИО, дата, статус, время прибытия»."""
+def arrival_report(
+    db, journal_id: int | None = None, day: date | None = None
+) -> tuple[list[str], list[list[str]]]:
+    """Плоская таблица «дисциплина, группа, ФИО, дата, статус, время прибытия".
 
-    day = day or date.today()
-    students, dates, cells = db.journal(group_number=group_number)
+    Без journal_id обходит все журналы: такой отчёт нужен, чтобы сдать посещаемость
+    по всем дисциплинам сразу, а не по одному файлу на каждую.
+    """
 
-    header = ["Группа", "ФИО", "Дата", "Статус", "Время прибытия", "Отредактировано вручную"]
+    journals = (
+        [db.get_journal(journal_id)]
+        if journal_id is not None
+        else [row for row in db.journals() if row["mark_count"]]
+    )
+
+    header = [
+        "Дисциплина",
+        "Группа",
+        "ФИО",
+        "Дата",
+        "Статус",
+        "Время прибытия",
+        "Отредактировано вручную",
+    ]
     rows = []
 
-    for student in students:
+    for journal in journals:
+        if journal is None:
+            continue
+
+        students, dates, cells = db.journal(journal["id"])
+
         for item in dates:
             if day and item != day:
                 continue
 
-            cell = cells.get((student["id"], item.isoformat()))
+            for student in students:
+                cell = cells.get((student["id"], item.isoformat()))
 
-            if cell is None:
-                continue
+                if cell is None:
+                    continue
 
-            rows.append(
-                [
-                    student["group_number"],
-                    student["full_name"],
-                    item.strftime("%d.%m.%Y"),
-                    config.STATUS_NAMES.get(cell["status"], cell["status"]),
-                    cell["arrival_time"] or "",
-                    "да" if cell["manual"] else "",
-                ]
-            )
+                rows.append(
+                    [
+                        journal["subject"],
+                        student["group_number"],
+                        student["full_name"],
+                        item.strftime("%d.%m.%Y"),
+                        config.STATUS_NAMES.get(cell["status"], cell["status"]),
+                        cell["arrival_time"] or "",
+                        "да" if cell["manual"] else "",
+                    ]
+                )
 
     return header, rows
 

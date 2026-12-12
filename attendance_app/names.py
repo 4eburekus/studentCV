@@ -12,6 +12,29 @@ import unicodedata
 
 SEPARATORS = re.compile(r"[\s_\-.,]+")
 
+GROUP_SPACES = re.compile(r"\s+")
+
+
+def clean_group(value: str) -> str:
+    """Вид номера группы для записи в БД: без висячих и двойных пробелов.
+
+    Регистр сохраняем: «23-ИСбо-4б» — так его написала учебная часть, и
+    приводить к верхнему регистру значит менять то, что видит пользователь.
+    """
+
+    return GROUP_SPACES.sub(" ", str(value or "").strip())
+
+
+def group_key(value: str) -> str:
+    """Ключ группы для сравнения: регистронезависимо и без пробелов.
+
+    Сравнение групп в SQL не спасает: NOCASE и lower() в SQLite складывают
+    только ASCII, а группы кириллицей. Поэтому «ис-21» и «ИС-21» считаем одной
+    группой на уровне Python, а не запроса.
+    """
+
+    return GROUP_SPACES.sub("", str(value or "").strip()).casefold()
+
 
 def normalize(value: str) -> str:
     """Вид имени, по которому сравниваем: нижний регистр, ё->е, один пробел.

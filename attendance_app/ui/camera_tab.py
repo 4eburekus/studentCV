@@ -56,6 +56,7 @@ class CameraTab(QWidget):
     def _build(self) -> None:
         root = QVBoxLayout(self)
         root.addLayout(self._controls())
+        root.addWidget(self._journal_bar())
 
         splitter = QSplitter(Qt.Orientation.Vertical)
         splitter.addWidget(self._view())
@@ -63,6 +64,33 @@ class CameraTab(QWidget):
         splitter.setStretchFactor(0, 4)
         splitter.setStretchFactor(1, 1)
         root.addWidget(splitter)
+
+    def _journal_bar(self) -> QWidget:
+        """Отдельная строка над видео: в какой журнал пишет камера.
+
+        Отмечать студентов теперь можно в несколько журналов одной группы,
+        поэтому цель отметки должна быть видна постоянно, а не только в статусе.
+        """
+
+        bar = QWidget()
+        row = QHBoxLayout(bar)
+        row.setContentsMargins(0, 0, 0, 0)
+
+        row.addWidget(QLabel("Отметки идут в:"))
+
+        self.journal_label = QLabel("журнал не выбран")
+        self.journal_label.setStyleSheet("color: #b00020; font-weight: bold;")
+        row.addWidget(self.journal_label)
+
+        row.addStretch()
+
+        self.goto_journal = QPushButton("Выбрать журнал")
+        self.goto_journal.clicked.connect(
+            lambda: self.window.tabs.setCurrentWidget(self.window.journal)
+        )
+        row.addWidget(self.goto_journal)
+
+        return bar
 
     def _controls(self) -> QHBoxLayout:
         row = QHBoxLayout()
@@ -174,8 +202,8 @@ class CameraTab(QWidget):
         title = QLabel("Кто прошёл перед камерой")
         layout.addWidget(title)
 
-        self.feed = QTableWidget(0, 4)
-        self.feed.setHorizontalHeaderLabels(["Время", "Студент", "Статус", "Пара"])
+        self.feed = QTableWidget(0, 5)
+        self.feed.setHorizontalHeaderLabels(["Время", "Студент", "Статус", "Пара", "Журнал"])
         self.feed.verticalHeader().setVisible(False)
         self.feed.setEditTriggers(QAbstractItemView.EditTrigger.NoEditTriggers)
         self.feed.setSelectionBehavior(QAbstractItemView.SelectionBehavior.SelectRows)
@@ -290,6 +318,7 @@ class CameraTab(QWidget):
                 event["name"],
                 config.STATUS_NAMES.get(event["status"], event["status"]),
                 f"пара {event['lesson']}" if event.get("lesson") else "вне расписания",
+                event.get("journal", ""),
             ]
         ):
             item = QTableWidgetItem(value)
@@ -306,8 +335,10 @@ class CameraTab(QWidget):
             self.feed.scrollToBottom()
 
         self.window.journal.reload()
+        journal = event.get("journal") or "журнал не выбран"
         self.window.set_status(
-            f"{event['name']} — {config.STATUS_NAMES.get(event['status'])} в {event['arrival']}"
+            f"{event['name']} — {config.STATUS_NAMES.get(event['status'])} в {event['arrival']} "
+            f"({journal})"
         )
 
     def on_status(self, message: str) -> None:
@@ -315,3 +346,28 @@ class CameraTab(QWidget):
 
     def show_message(self, text: str) -> None:
         self.view.setText(text)
+
+    def show_journal(self) -> None:
+        """Показывает, в какой журнал пишет камера.
+
+        Журналов у группы теперь несколько, и без названия нельзя понять, кому
+        из студентов ставится отметка.
+        """
+
+        journal_id = self.service.journal_id
+        row = self.db.get_journal(journal_id) if journal_id is not None else None
+
+        if row is None:
+            self.journal_label.setText("журнал не выбран — отметки не пишутся")
+            self.journal_label.setStyleSheet("color: #b00020; font-weight: bold;")
+            self.journal_label.setToolTip(
+                "Выберите или создайте журнал на вкладке «Журнал»."
+            )
+            return
+
+        title = self.db.journal_title(row)
+        self.journal_label.setText(f"пишет в журнал: {title}")
+        self.journal_label.setStyleSheet("color: #1b5e20; font-weight: bold;")
+        self.journal_label.setToolTip(
+            "Отметки с камеры идут в этот журнал. Сменить — на вкладке «Журнал»."
+        )
