@@ -280,43 +280,95 @@ def export_xlsx(path: Path, header: list[str], rows: list[list[str]]) -> None:
     workbook.save(path)
 
 
-def _column_widths(painter, header: list[str], rows: list[list[str]], total: int) -> list[int]:
-    """Ширины колонок по содержимому, вписанные в ширину страницы.
+MIN_COLUMN = 30
 
-    Считаем естественную ширину каждой колонки (самая длинная строка),
-    ограничиваем снизу и сверху и масштабируем так, чтобы сумма давала ровно
-    total. Иначе колонки едут внахлёст: раньше для всех колонок применялся один
-    шаг, а для двух первых — другой.
+
+def _column_widths(painter, header: list[str], rows: list[list[str]], total: int,
+                   label_columns: int = 2) -> list[int]:
+    """Ширины колонок по содержимому.
+
+    Служебные колонки (группа, ФИО) получают естественную ширину, остальные
+    делят остаток. Если колонок-дат столько, что остаток не спасает, даты
+    сжимаются до ширины собственного заголовка — дату в шапке читать обязан
+    обязательно, а содержимое ячейки обрежет _elide. Дальше таблицу делит на
+    страницы _column_blocks.
+
+    Сжимать всё подряд до «влезет на одну страницу» нельзя: на 60+ датах это
+    даёт колонки по 9px, то есть файл, который невозможно прочитать.
     """
 
     from PySide6.QtGui import QFontMetrics
 
+    if not header:
+        return []
+
     metrics = QFontMetrics(painter.font())
     pad = 14
-    minimum = 30
-    maximum = max(minimum, int(total * 0.26))
+    labels = min(label_columns, len(header))
+    maximum = max(MIN_COLUMN, int(total * 0.26))
 
-    wanted = []
+    natural = []
 
     for index in range(len(header)):
         texts = [header[index]] + [row[index] for row in rows if index < len(row)]
         widest = max((metrics.horizontalAdvance(text or "") for text in texts), default=0)
-        wanted.append(min(maximum, max(minimum, widest + pad)))
+        natural.append(min(maximum, max(MIN_COLUMN, widest + pad)))
 
-    if not wanted:
-        return []
+    head = [max(MIN_COLUMN, metrics.horizontalAdvance(text or "") + 8) for text in header]
 
-    scale = total / sum(wanted)
-    widths = [max(minimum, int(value * scale)) for value in wanted]
+    label_width = sum(natural[:labels])
+    room = total - label_width
+    data = natural[labels:]
 
-    # Округление может дать переполнение на пару пикселей — срезаем по последней колонке.
-    overflow = sum(widths) - total
+    if not data:
+        return natural
 
-    if overflow > 0:
-        widest_index = max(range(len(widths)), key=lambda i: widths[i])
-        widths[widest_index] = max(minimum, widths[widest_index] - overflow)
+    if sum(data) <= room:
+        # Места хватает: растягиваем, чтобы таблица выглядела заполненной.
+        scale = room / sum(data)
+        data = [max(MIN_COLUMN, int(value * scale)) for value in data]
+    else:
+        # Места нет: держим минимум, при котором читается заголовок колонки.
+        data = [max(MIN_COLUMN, min(head[labels + i], value)) for i, value in enumerate(data)]
 
-    return widths
+    return natural[:labels] + data
+
+
+def _column_blocks(widths: list[int], available: int, label_columns: int = 2) -> list[list[int]]:
+    """Группы индексов колонок, каждая влезаёт в ширину страницы.
+
+    Служебные колонки входят в каждую группу: иначе продолжение журнала нельзя
+    прочитать, не держа перед глазами первую страницу с ФИО.
+    """
+
+    labels = list(range(min(label_columns, len(widths))))
+
+    # Одна колонка (например, только ФИО) не делится: служебных колонок нет,
+    # и повторять их в блоках нечего.
+    if len(labels) >= len(widths) or sum(widths) <= available:
+        return [list(range(len(widths)))]
+
+    room = available - sum(widths[index] for index in labels)
+    blocks: list[list[int]] = []
+    current: list[int] = []
+    used = 0
+
+    for index in range(len(labels), len(widths)):
+        value = widths[index]
+
+        # Колонка шире всего остатка — ей нужна собственная страница.
+        if current and used + value > room:
+            blocks.append(labels + current)
+            current = []
+            used = 0
+
+        current.append(index)
+        used += value
+
+    if current:
+        blocks.append(labels + current)
+
+    return blocks or [list(range(len(widths)))]
 
 
 def _elide(painter, text: str, width: float) -> str:
@@ -374,57 +426,64 @@ def export_pdf(path: Path, title: str, header: list[str], rows: list[list[str]])
     # Шрифт ставим ДО расчёта: QFontMetrics берётся из painter.font(), и без
     # этого ширины считались бы для системного 12pt, а рисовались 8pt.
     painter.setFont(body)
-    columns = _column_widths(painter, header, rows, width - 2 * margin)
-    offsets = [margin]
 
-    for value in columns[:-1]:
-        offsets.append(offsets[-1] + value)
+    available = width - 2 * margin
+    columns = _column_widths(painter, header, rows, available)
+    blocks = _column_blocks(columns, available)
 
     center = Qt.AlignmentFlag.AlignVCenter | Qt.AlignmentFlag.AlignHCenter
     left = Qt.AlignmentFlag.AlignVCenter | Qt.AlignmentFlag.AlignLeft
 
-    def draw_row(y: int, values: list[str], is_header: bool) -> int:
+    def draw_row(y: int, values: list[str], indexes: list[int], is_header: bool) -> int:
         painter.setFont(bold if is_header else body)
+        x = margin
 
-        for index, text in enumerate(values):
-            if index >= len(columns):
+        for index in indexes:
+            if index >= len(values):
                 break
 
-            cell = QRectF(offsets[index], y, columns[index] - 4, row_height)
+            text = str(values[index])
+            cell = QRectF(x, y, columns[index] - 4, row_height)
 
             # Выравнивание по длине: короткие отметки центрируем, длинные имена
             # прижимаем влево, иначе ФИО читается как набор разбросанных букв.
             align = center if len(text) <= 8 else left
-
             painter.drawText(cell, align, _elide(painter, text, cell.width()))
+
+            x += columns[index]
 
         return y + row_height
 
-    def draw_header(y: int) -> int:
-        return draw_row(y, header, is_header=True)
-
-    y = margin
-    painter.setFont(title_font)
-    painter.drawText(QRectF(margin, y, width - 2 * margin, 26), left, title)
-    y += 34
-
-    y = draw_header(y)
+    def draw_header(y: int, indexes: list[int]) -> int:
+        return draw_row(y, header, indexes, is_header=True)
 
     pen = QPen(QColor(190, 190, 190))
     pen.setWidthF(0.4)
 
-    for row in rows:
-        if y + row_height > height - margin:
-            painter.end()
-            painter.begin(writer)
-            y = margin
-            y = draw_header(y)
+    for block_number, indexes in enumerate(blocks, start=1):
+        # Каждая группа колонок — свой набор страниц. Продолжение помечается,
+        # чтобы листы не перепутались при печати семестрового журнала.
+        suffix = f" — колонки {block_number} из {len(blocks)}" if len(blocks) > 1 else ""
 
-        painter.setPen(QPen(QColor(20, 20, 20)))
-        y = draw_row(y, row, is_header=False)
+        y = margin
+        painter.setFont(title_font)
+        painter.drawText(QRectF(margin, y, available, 26), left, title + suffix)
+        y += 34
 
-        painter.setPen(pen)
-        painter.drawLine(margin, y, width - margin, y)
+        y = draw_header(y, indexes)
+
+        for row in rows:
+            if y + row_height > height - margin:
+                painter.end()
+                painter.begin(writer)
+                y = margin
+                y = draw_header(y, indexes)
+
+            painter.setPen(QPen(QColor(20, 20, 20)))
+            y = draw_row(y, row, indexes, is_header=False)
+
+            painter.setPen(pen)
+            painter.drawLine(margin, y, width - margin, y)
 
     painter.end()
 

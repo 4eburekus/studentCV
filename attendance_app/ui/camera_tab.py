@@ -30,6 +30,11 @@ COLORS = {status: QColor(value) for status, value in config.COLORS.items()}
 
 ROLE_STUDENT = Qt.ItemDataRole.UserRole
 
+# Предел строк ленты. Сам список событий тоже ограничен, и без усечения таблицы
+# виджет разрастался бы до бесконечности: строки в него добавлялись, но не
+# удалялись, а за учебный день их сотни.
+MAX_FEED_ROWS = 200
+
 
 class CameraTab(QWidget):
     """Отдельная вкладка с изображением с камеры и лентой распознаваний."""
@@ -370,6 +375,9 @@ class CameraTab(QWidget):
                     item.setBackground(color)
 
             self.feed.setItem(row, column, item)
+
+        while self.feed.rowCount() > MAX_FEED_ROWS:
+            self.feed.removeRow(0)
 
         if self.feed.rowCount() > 1:
             self.feed.scrollToBottom()

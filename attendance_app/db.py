@@ -81,8 +81,11 @@ _MARKER_COLUMN = "journal_id"
 
 
 class Database:
-    def __init__(self, path: Path = config.DB_PATH, shared: sqlite3.Connection | None = None):
-        self.path = Path(path)
+    def __init__(self, path: Path | None = None, shared: sqlite3.Connection | None = None):
+        # Путь берётся в момент вызова, а не как значение по умолчанию: дефолт
+        # вычислялся бы при импорте модуля, и подменить базу в тесте (или при
+        # переносе папки data/) было бы нельзя.
+        self.path = Path(path) if path is not None else config.DB_PATH
         self.path.parent.mkdir(parents=True, exist_ok=True)
 
         # sqlite3 разрешает использовать соединение только в том потоке, где его
@@ -104,7 +107,6 @@ class Database:
         """Новое соединение с той же базой — для другого потока."""
 
         return Database(self.path, shared=sqlite3.connect(str(self.path), timeout=10.0))
-
     def close(self) -> None:
         self.conn.close()
 

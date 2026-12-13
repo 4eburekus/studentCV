@@ -15,6 +15,7 @@ shots/
 
 # Python
 __pycache__/
+.pytest_cache/
 *.py[cod]
 .venv/
 venv/
@@ -29,6 +30,7 @@ venv/
 # Слева ОБЯЗАТЕЛЬНО / - без якоря паттерн матчит на любом уровне и глушит
 # __init__.py (проверено: `_*.py` ловил app/__init__.py).
 /_*.py
+/_*.md
 /_*.json
 /_*.txt
 /_*.sql

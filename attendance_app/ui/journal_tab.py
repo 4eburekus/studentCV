@@ -42,17 +42,25 @@ ROLE_DATE = Qt.ItemDataRole.UserRole + 1
 TIME_RE = re.compile(r"^\d{1,2}:\d{2}(:\d{2})?$")
 
 # Что пользователь может напечатать в ячейке вместо «+»/«-».
+# Короткие знаки («о», «оп») требуют точного совпадения, длинные слова
+# допускают префикс: иначе «отлично» считалось опозданием, а «привет» —
+# присутствием человека, которого на паре не было.
 STATUS_TOKENS = {
     "+": config.STATUS_PRESENT,
-    "пр": config.STATUS_PRESENT,
-    "пришел": config.STATUS_PRESENT,
-    "пришёл": config.STATUS_PRESENT,
+    "прис": config.STATUS_PRESENT,
+    "приш": config.STATUS_PRESENT,
+    "плюс": config.STATUS_PRESENT,
     "-": config.STATUS_ABSENT,
     "нет": config.STATUS_ABSENT,
+    "отс": config.STATUS_ABSENT,
+    "минус": config.STATUS_ABSENT,
     "о": config.STATUS_LATE,
     "оп": config.STATUS_LATE,
     "опозд": config.STATUS_LATE,
 }
+
+# Токены короче этого значения understood только целиком.
+EXACT_LENGTH = 3
 
 
 def is_time(value: str) -> bool:
@@ -60,7 +68,11 @@ def is_time(value: str) -> bool:
 
 
 def normalize_time(value: str) -> str | None:
-    """чч:мм -> чч:мм:сс, чтобы в БД лежал один формат."""
+    """чч:мм -> чч:мм:сс, чтобы в БД лежал один формат.
+
+    Формат по регэкспу ещё не значит «время»: 09:70 синтаксически верно, но
+    такого часа нет, а в журнал и в выгрузку он ушёл бы как настоящий.
+    """
 
     value = value.strip()
 
@@ -72,9 +84,12 @@ def normalize_time(value: str) -> str | None:
     if len(parts) == 2:
         parts.append("00")
 
-    hours, minutes, seconds = parts
+    hours, minutes, seconds = (int(part) for part in parts)
 
-    return f"{int(hours):02d}:{int(minutes):02d}:{int(seconds):02d}"
+    if not (0 <= hours < 24 and 0 <= minutes < 60 and 0 <= seconds < 60):
+        return None
+
+    return f"{hours:02d}:{minutes:02d}:{seconds:02d}"
 
 
 def parse_cell(raw: str) -> tuple[str | None, str]:
@@ -98,13 +113,24 @@ def parse_cell(raw: str) -> tuple[str | None, str]:
             continue
 
         if is_time(token):
-            arrival = normalize_time(token) or ""
+            normalized = normalize_time(token)
+
+            if normalized is None:
+                # Похоже на время, но такого часа/минуты нет — молча ставить
+                # отметку по такому вводу нельзя.
+                return None, ""
+
+            arrival = normalized
             continue
 
         matched = None
 
         for key, value in STATUS_TOKENS.items():
-            if token == key or token.startswith(key):
+            # Короткие знаки understood только целиком: иначе «о» цеплялось к
+            # «отлично», а «пр» — к «привет».
+            acceptable = token == key if len(key) < EXACT_LENGTH else token.startswith(key)
+
+            if acceptable:
                 matched = value
                 break
 
@@ -942,16 +968,19 @@ class JournalTab(QWidget):
         student_id = item.data(ROLE_STUDENT)
         day = date.fromisoformat(item.data(ROLE_DATE))
 
-        status, arrival = parse_cell(item.text())
+        # Текст читаем ДО reload(): перестройка таблицы удаляет этот QTableWidgetItem,
+        # и обращение к нему в тексте сообщения давало RuntimeError вместо подсказки.
+        raw = item.text()
+        status, arrival = parse_cell(raw)
 
         if status is None:
-            self.reload()
             QMessageBox.warning(
                 self,
                 "Не понял отметку",
-                f"«{item.text()}» не является отметкой.\n\n"
+                f"«{raw}» не является отметкой.\n\n"
                 "Допустимо: + , - , О , «+ 09:15», «О 10:20:30», просто время «09:15».",
             )
+            self.reload()
             return
 
         self.db.mark(

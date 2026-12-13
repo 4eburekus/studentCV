@@ -46,10 +46,12 @@ class ReferenceLoader:
     минуты. Здесь фото даёт эмбеддинг один раз, дальше он берётся из SQLite.
     """
 
-    def __init__(self, db, processor, photos_dir: Path = config.PHOTOS_DIR):
+    def __init__(self, db, processor, photos_dir: Path | None = None):
         self.db = db
         self.processor = processor
-        self.photos_dir = Path(photos_dir)
+        # None, а не config.PHOTOS_DIR в сигнатуре: иначе папка «замерла» бы на
+        # момент импорта модуля и её нельзя было подменить в тесте.
+        self.photos_dir = Path(photos_dir) if photos_dir is not None else config.PHOTOS_DIR
 
     def scan(self, progress=None) -> dict:
         """Обходит папку и складывает новые эмбеддинги в БД.
@@ -295,11 +297,18 @@ class RecognitionService:
         self._status(f"Модель загружена ({description})")
 
     def reload_gallery(self) -> int:
-        """Перечитывает эталоны из БД. Возвращает число людей с эталонами."""
+        """Перечитывает эталоны из БД. Возвращает число людей с эталонами.
+
+        Матчер появляется только в load_model(), а этот метод вызывают и до
+        запуска камеры (вкладка «Студенты» — после импорта и удаления), поэтому
+        без проверки тут летит AttributeError.
+        """
 
         self.gallery = self.db.gallery()
         self.index = names.NameIndex(self.db.students())
-        self._matcher.threshold = self.threshold
+
+        if self._matcher is not None:
+            self._matcher.threshold = self.threshold
 
         return len(self.gallery)
 
