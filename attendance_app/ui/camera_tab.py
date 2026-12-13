@@ -28,6 +28,8 @@ from .. import config
 
 COLORS = {status: QColor(value) for status, value in config.COLORS.items()}
 
+ROLE_STUDENT = Qt.ItemDataRole.UserRole
+
 
 class CameraTab(QWidget):
     """Отдельная вкладка с изображением с камеры и лентой распознаваний."""
@@ -199,7 +201,10 @@ class CameraTab(QWidget):
         layout = QVBoxLayout(box)
         layout.setContentsMargins(0, 0, 0, 0)
 
-        title = QLabel("Кто прошёл перед камерой")
+        title = QLabel(
+            "Кто прошёл перед камерой — двойной клик по ФИО открывает эталон, "
+            "правая кнопка — выбор приложения"
+        )
         layout.addWidget(title)
 
         self.feed = QTableWidget(0, 5)
@@ -209,9 +214,40 @@ class CameraTab(QWidget):
         self.feed.setSelectionBehavior(QAbstractItemView.SelectionBehavior.SelectRows)
         self.feed.horizontalHeader().setSectionResizeMode(1, QHeaderView.ResizeMode.Stretch)
         self.feed.setMaximumHeight(200)
+        self.feed.itemDoubleClicked.connect(self._on_reference_click)
+        self.feed.setContextMenuPolicy(Qt.ContextMenuPolicy.CustomContextMenu)
+        self.feed.customContextMenuRequested.connect(self._on_reference_menu)
         layout.addWidget(self.feed)
 
         return box
+
+    def _student_of(self, item) -> int | None:
+        """Id студента по ячейке строки ленты."""
+
+        if item is None:
+            return None
+
+        row = item.row()
+        named = self.feed.item(row, 1)
+
+        return named.data(ROLE_STUDENT) if named is not None else None
+
+    def _on_reference_click(self, item) -> None:
+        # Реагируем только на ФИО: двойной клик по статусу или паре не должен
+        # открывать фотографию.
+        if item is None or item.column() != 1:
+            return
+
+        student_id = self._student_of(item)
+
+        if student_id is not None:
+            self.window.open_reference(student_id)
+
+    def _on_reference_menu(self, position) -> None:
+        student_id = self._student_of(self.feed.itemAt(position))
+
+        if student_id is not None:
+            self.window.reference_menu(student_id, self.feed.viewport().mapToGlobal(position))
 
     # ------------------------------------------------------------------ #
 
@@ -322,6 +358,10 @@ class CameraTab(QWidget):
             ]
         ):
             item = QTableWidgetItem(value)
+
+            if column == 1:
+                item.setData(ROLE_STUDENT, event["student_id"])
+                item.setToolTip("Двойной клик — открыть эталон")
 
             if column == 2:
                 color = COLORS.get(event["status"])

@@ -412,6 +412,9 @@ class JournalTab(QWidget):
         self.table.setSelectionBehavior(QAbstractItemView.SelectionBehavior.SelectItems)
         self.table.currentItemChanged.connect(self._on_select)
         self.table.itemChanged.connect(self._on_edit)
+        self.table.itemDoubleClicked.connect(self._on_double_click)
+        self.table.setContextMenuPolicy(Qt.ContextMenuPolicy.CustomContextMenu)
+        self.table.customContextMenuRequested.connect(self._on_context_menu)
 
         return self.table
 
@@ -763,6 +766,7 @@ class JournalTab(QWidget):
 
             name = QTableWidgetItem(student["full_name"])
             name.setFlags(Qt.ItemFlag.ItemIsEnabled | Qt.ItemFlag.ItemIsSelectable)
+            name.setData(ROLE_STUDENT, student["id"])
             name.setToolTip(self._student_tooltip(student))
 
             self.table.setItem(row, 0, group)
@@ -781,8 +785,37 @@ class JournalTab(QWidget):
 
         return (
             f"{student['full_name']}, группа {student['group_number']}\n"
-            f"Эталонов лица: {refs} из {config.MAX_REFERENCES}"
+            f"Эталонов лица: {refs} из {config.MAX_REFERENCES}\n"
+            "Двойной клик — открыть эталон, правая кнопка — выбор приложения"
         )
+
+    # ------------------------------------------------------------------ #
+    # Эталон по клику на ФИО
+    # ------------------------------------------------------------------ #
+
+    def _on_double_click(self, item) -> None:
+        """Клик по ФИО открывает эталон; клик по дате остаётся правкой отметки."""
+
+        if item.column() != 1:
+            return
+
+        student_id = item.data(ROLE_STUDENT)
+
+        if student_id is None:
+            return
+
+        self.window.open_reference(student_id)
+
+    def _on_context_menu(self, position) -> None:
+        item = self.table.itemAt(position)
+
+        if item is None or item.column() != 1:
+            return
+
+        student_id = item.data(ROLE_STUDENT)
+
+        if student_id is not None:
+            self.window.reference_menu(student_id, self.table.viewport().mapToGlobal(position))
 
     def _cell_item(self, student_id: int, day: date, cell) -> QTableWidgetItem:
         status, arrival = self._cell_state(cell)

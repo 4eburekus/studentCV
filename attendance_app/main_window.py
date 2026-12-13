@@ -5,12 +5,13 @@ from __future__ import annotations
 from datetime import date
 from pathlib import Path
 
-from PySide6.QtCore import Qt, QTimer
+from PySide6.QtCore import QPoint, Qt, QTimer
 from PySide6.QtWidgets import (
     QApplication,
     QFileDialog,
     QLabel,
     QMainWindow,
+    QMenu,
     QMessageBox,
     QProgressBar,
     QPushButton,
@@ -21,7 +22,7 @@ from PySide6.QtWidgets import (
     QWizardPage,
 )
 
-from . import config, import_export, lessons
+from . import config, import_export, lessons, viewer
 from .cv_service import RecognitionService
 from .db import Database
 from .ui.camera_tab import CameraTab
@@ -184,6 +185,133 @@ class MainWindow(QMainWindow):
             "Файл → Выгрузить журнал — xlsx, csv или pdf по открытому журналу;\n"
             "время прибытия — одним файлом по всем журналам.",
         )
+
+    # ------------------------------------------------------------------ #
+    # Эталон по клику на ФИО
+    # ------------------------------------------------------------------ #
+
+    def open_reference(self, student_id: int, choose_app: bool = False) -> None:
+        """Открывает фото-эталон студента штатными средствами Windows.
+
+        Если эталонов несколько, берётся первый по имени файла — тот же, что и
+        при прошлом клике, иначе «первый» менялся бы от запуска к запуску.
+        """
+
+        files = viewer.reference_files(self.db, student_id)
+        name = self._student_name(student_id)
+
+        if not files:
+            answer = QMessageBox.question(
+                self,
+                "Эталон не найден",
+                f"У «{name}» нет фотографии-эталона в {config.PHOTOS_DIR}.\n\n"
+                "Открыть папку эталонов?",
+                QMessageBox.StandardButton.Yes | QMessageBox.StandardButton.No,
+            )
+
+            if answer == QMessageBox.StandardButton.Yes:
+                self._open_in_explorer(config.PHOTOS_DIR)
+
+            self.set_status(f"Эталон не найден: {name}")
+            return
+
+        path = files[0]
+        operation = "openas" if choose_app else None
+        error = viewer.open_file(path, operation)
+
+        if error:
+            # Раньше сюда попадал запасной «показать в папке», и пункт «Выбрать
+            # приложение» тихо открывал проводник — то есть делал не то, о чём
+            # просила подпись. Теперь говорим, что не вышло, и даём выбор.
+            answer = QMessageBox.question(
+                self,
+                "Не удалось открыть",
+                f"{path.name}: {error}\n\nПоказать файл в папке эталонов?",
+                QMessageBox.StandardButton.Yes | QMessageBox.StandardButton.No,
+            )
+
+            if answer == QMessageBox.StandardButton.Yes:
+                shown = viewer.show_in_folder(path)
+                self.set_status(
+                    f"Показан в папке: {path.name}" if not shown else f"Не удалось: {shown}"
+                )
+            else:
+                self.set_status(f"Не удалось открыть {path.name}: {error}")
+
+            return
+
+        extra = f" (ещё {len(files) - 1})" if len(files) > 1 else ""
+        self.set_status(
+            f"Эталон: {path.name}{extra}" + (" — выбор приложения" if choose_app else "")
+        )
+
+    def build_reference_menu(self, student_id: int) -> QMenu:
+        """Собирает меню по ФИО. Отдельно от показа: модальный exec() нельзя
+        проверить без зависания, а логика пунктов интересна сама по себе."""
+
+        files = viewer.reference_files(self.db, student_id)
+        menu = QMenu(self)
+
+        if not files:
+            disabled = menu.addAction("Эталонов нет")
+            disabled.setEnabled(False)
+            menu.addSeparator()
+            menu.addAction(
+                "Открыть папку эталонов",
+                lambda: self._open_in_explorer(config.PHOTOS_DIR),
+            )
+            return menu
+
+        first = files[0]
+        menu.addAction(
+            f"Открыть эталон — {first.name}",
+            lambda: self.open_reference(student_id),
+        )
+        menu.addAction(
+            "Выбрать приложение…",
+            lambda: self.open_reference(student_id, choose_app=True),
+        )
+
+        # Остальные эталоны того же человека: «первый» выбран по имени файла,
+        # но посмотреть остальные тоже нужно.
+        for path in files[1:]:
+            menu.addAction(
+                f"Открыть {path.name}",
+                lambda checked=False, target=path: self._open_path(target),
+            )
+
+        menu.addSeparator()
+        menu.addAction("Показать в папке", lambda: self._show_in_folder(first))
+
+        return menu
+
+    def reference_menu(self, student_id: int, global_pos) -> None:
+        menu = self.build_reference_menu(student_id)
+        menu.exec(global_pos if global_pos is not None else QPoint(0, 0))
+
+    def _show_in_folder(self, path: Path) -> None:
+        """Проводник с выделенным файлом: в папке эталонов десятки снимков."""
+
+        error = viewer.show_in_folder(path)
+
+        if error:
+            self.set_status(f"Не удалось показать {path.name}: {error}")
+
+    def _open_path(self, path: Path) -> None:
+        error = viewer.open_file(path)
+
+        if error:
+            QMessageBox.critical(self, "Не удалось открыть", f"{path.name}: {error}")
+            return
+
+        self.set_status(f"Открыт эталон: {path.name}")
+
+    def _student_name(self, student_id: int) -> str:
+        row = self.db.conn.execute(
+            "SELECT full_name FROM students WHERE id = ?", (student_id,)
+        ).fetchone()
+
+        return row["full_name"] if row else f"#{student_id}"
 
     # ------------------------------------------------------------------ #
     # Мост поток -> GUI
