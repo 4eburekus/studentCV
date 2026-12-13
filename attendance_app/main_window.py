@@ -2,12 +2,14 @@
 
 from __future__ import annotations
 
+import sqlite3
 from datetime import date
 from pathlib import Path
 
 from PySide6.QtCore import QPoint, Qt, QTimer
 from PySide6.QtWidgets import (
     QApplication,
+    QDialog,
     QFileDialog,
     QLabel,
     QMainWindow,
@@ -27,6 +29,7 @@ from .cv_service import RecognitionService
 from .db import Database
 from .ui.camera_tab import CameraTab
 from .ui.journal_tab import JournalTab
+from .ui.login_tab import AddTeacherDialog, ChangePasswordDialog, LoginDialog
 from .ui.students_tab import StudentsTab
 
 
@@ -87,10 +90,15 @@ class FirstRunPage(QWizardPage):
 
 
 class MainWindow(QMainWindow):
-    def __init__(self):
+    def __init__(self, teacher=None):
         super().__init__()
 
-        self.setWindowTitle(config.APP_NAME)
+        # Кто вошёл. None допускается: тесты и скрипты строят окно без входа,
+        # но боевой запуск идёт через run(), который вход требует.
+        self.teacher = teacher
+        self._relogin = False
+
+        self.setWindowTitle(self._window_title())
         self.resize(1280, 820)
 
         config.ensure_dirs()
@@ -146,6 +154,14 @@ class MainWindow(QMainWindow):
     # Меню
     # ------------------------------------------------------------------ #
 
+    def _window_title(self) -> str:
+        """ФИО вошедшего в заголовке: на общей машине видно, чей журнал открыт."""
+
+        if self.teacher is None:
+            return config.APP_NAME
+
+        return f"{config.APP_NAME} — {self.teacher['full_name']}"
+
     def _build_menu(self) -> None:
         menu = self.menuBar().addMenu("Файл")
 
@@ -164,9 +180,58 @@ class MainWindow(QMainWindow):
         options.addAction("Запустить камеру", lambda: self.tabs.setCurrentWidget(self.camera))
         options.addAction("Остановить камеру", self.camera._on_stop)
 
+        account = self.menuBar().addMenu("Аккаунт")
+        account.addAction("Сменить пароль…", self._change_password)
+        account.addAction("Добавить преподавателя…", self._add_teacher)
+        account.addAction("Список преподавателей…", self._show_teachers)
+        account.addSeparator()
+        account.addAction("Сменить пользователя", self._logout)
+        account.addAction("Завершить работу", self.close)
+
         help_menu = self.menuBar().addMenu("Справка")
         help_menu.addAction("Как пользоваться", self._show_help)
         help_menu.addAction("Папка данных", lambda: self._open_in_explorer(config.DATA_DIR))
+
+    # ------------------------------------------------------------------ #
+    # Аккаунт
+    # ------------------------------------------------------------------ #
+
+    def _change_password(self) -> None:
+        if self.teacher is None:
+            QMessageBox.information(self, "Аккаунт", "Ты вошёл без учётной записи.")
+            return
+
+        dialog = ChangePasswordDialog(self.db, self.teacher, self)
+
+        if dialog.exec() == QDialog.DialogCode.Accepted:
+            self.set_status("Пароль изменён")
+
+    def _add_teacher(self) -> None:
+        dialog = AddTeacherDialog(self.db, self)
+
+        if dialog.exec() != QDialog.DialogCode.Accepted or dialog.created_id is None:
+            return
+
+        row = self.db.get_teacher(dialog.created_id)
+        self.set_status(f"Добавлен преподаватель: {row['full_name']} ({row['login']})")
+
+    def _show_teachers(self) -> None:
+        rows = self.db.teachers()
+        lines = [f"{row['login']:20s}  {row['full_name']}" for row in rows]
+        lines.insert(0, f"Преподавателей: {len(rows)}\n")
+
+        QMessageBox.information(self, "Преподаватели", "\n".join(lines))
+
+    def _logout(self) -> None:
+        """Закрывает окно с намерением вернуться к входу.
+
+        Отдельный флаг нужен, чтобы run() отличил смену пользователя от
+        обычного закрытия приложения.
+        """
+
+        self.service.stop()
+        self._relogin = True
+        self.close()
 
     def _toggle_recognition(self) -> None:
         self.camera.recognition_box.toggle()
@@ -535,11 +600,64 @@ class MainWindow(QMainWindow):
         super().closeEvent(event)
 
 
-def build_app() -> tuple[QApplication, MainWindow]:
-    app = QApplication.instance() or QApplication([])
+def login(db=None) -> sqlite3.Row | None:
+    """Показывает окно входа и возвращает вошедшего преподавателя или None.
+
+    Вынесено из run() и принимает готовое соединение: так проверяется вся логика
+    (первая база → регистрация, отмена → None, закрытие probe-соединения) без
+    запуска модального цикла приложения.
+
+    Соединение db не закрывается — оно чужое; если не передано, открывается
+    своё и закрывается перед выходом.
+    """
+
+    own = db is None
+    probe = Database() if own else db
+
+    try:
+        dialog = LoginDialog(probe)
+        return dialog.teacher if dialog.ask() else None
+    finally:
+        if own:
+            probe.close()
+
+
+def exec_app(app) -> int:
+    """Один вызов цикла событий, вынесенный ради проверяемости run().
+
+    Присвоить QApplication.exec нельзя: метод пришёл из Shiboken, присваивание
+    проходит молча, а вызов всё равно уходит в C++ — подмена не сработала бы, и
+    проверка зависла бы в настоящем модальном цикле. Тот же приём уже использован
+    в LoginDialog.ask().
+    """
+
+    return app.exec()
+
+
+def run(app=None) -> int:
+    """Полный цикл: вход → работа → (смена пользователя → вход).
+
+    Вход сделан на границе запуска, а не в конструкторе MainWindow: модальный
+    диалог в конструкторе вешал бы любые автоматические проверки окна, а их в
+    проекте несколько сотен.
+    """
+
+    app = app or QApplication.instance() or QApplication([])
     app.setApplicationName(config.APP_NAME)
     app.setStyle("Fusion")
+    config.ensure_dirs()
 
-    window = MainWindow()
+    while True:
+        teacher = login()
 
-    return app, window
+        if teacher is None:
+            return 0
+
+        window = MainWindow(teacher=teacher)
+        window.show()
+        exec_app(app)
+
+        # «Сменить пользователя» возвращает нас к окну входа, обычное закрытие
+        # завершает работу.
+        if not window._relogin:
+            return 0

@@ -59,7 +59,7 @@ def test_window_with_students_skips_wizard(qapp, db, dialogs, launches, lessons_
 def test_menu_sections(window):
     titles = [action.text() for action in window.menuBar().actions()]
 
-    assert titles == ["Файл", "Распознавание", "Справка"], titles
+    assert titles == ["Файл", "Распознавание", "Аккаунт", "Справка"], titles
 
 
 def test_file_menu_items(window):
