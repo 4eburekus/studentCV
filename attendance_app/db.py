@@ -18,7 +18,7 @@ from pathlib import Path
 
 import numpy as np
 
-from . import auth, config, names
+from . import config, names
 
 SCHEMA = """
 CREATE TABLE IF NOT EXISTS students (
@@ -64,15 +64,6 @@ CREATE TABLE IF NOT EXISTS lesson_days (
     lesson_date TEXT NOT NULL,
     created_at  TEXT NOT NULL,
     PRIMARY KEY (journal_id, lesson_date)
-);
-
-CREATE TABLE IF NOT EXISTS teachers (
-    id         INTEGER PRIMARY KEY AUTOINCREMENT,
-    login      TEXT NOT NULL UNIQUE,
-    full_name  TEXT NOT NULL,
-    password   TEXT NOT NULL,
-    created_at TEXT NOT NULL,
-    last_login TEXT
 );
 
 CREATE TABLE IF NOT EXISTS settings (
@@ -164,95 +155,6 @@ class Database:
     # ------------------------------------------------------------------ #
     # Настройки
     # ------------------------------------------------------------------ #
-
-    # ------------------------------------------------------------------ #
-    # Учётные записи преподавателей
-    #
-    # Логин сохраняется уже нормализованным (см. auth.normalize_login),
-    # поэтому точное сравнение в SQL корректно и для кириллицы: NOCASE и
-    # lower() в SQLite её не складывают, но нам они и не нужны.
-    # ------------------------------------------------------------------ #
-
-    def add_teacher(self, login: str, full_name: str, password: str) -> int | None:
-        """Создаёт учётку. None, если такой логин занят.
-
-        Пароль принимается уже хешем — вызывающий код зовёт auth.hash_password.
-        """
-
-        login = auth.normalize_login(login)
-        full_name = (full_name or "").strip() or login
-
-        if not login or not password:
-            raise ValueError("Нужно указать логин и пароль")
-
-        try:
-            cursor = self.conn.execute(
-                "INSERT INTO teachers (login, full_name, password, created_at) "
-                "VALUES (?, ?, ?, ?)",
-                (login, full_name, password, _now()),
-            )
-        except sqlite3.IntegrityError:
-            return None
-
-        self.conn.commit()
-        return int(cursor.lastrowid)
-
-    def teacher_by_login(self, login: str) -> sqlite3.Row | None:
-        return self.conn.execute(
-            "SELECT * FROM teachers WHERE login = ?", (auth.normalize_login(login),)
-        ).fetchone()
-
-    def get_teacher(self, teacher_id: int | None) -> sqlite3.Row | None:
-        if teacher_id is None:
-            return None
-
-        return self.conn.execute(
-            "SELECT * FROM teachers WHERE id = ?", (teacher_id,)
-        ).fetchone()
-
-    def teachers(self) -> list[sqlite3.Row]:
-        return self.conn.execute(
-            "SELECT id, login, full_name, created_at, last_login FROM teachers ORDER BY login"
-        ).fetchall()
-
-    def teacher_count(self) -> int:
-        return self.conn.execute("SELECT COUNT(*) AS n FROM teachers").fetchone()["n"]
-
-    def touch_login(self, teacher_id: int) -> None:
-        self.conn.execute(
-            "UPDATE teachers SET last_login = ? WHERE id = ?", (_now(), teacher_id)
-        )
-        self.conn.commit()
-
-    def set_password(self, teacher_id: int, password_hash: str) -> None:
-        self.conn.execute(
-            "UPDATE teachers SET password = ? WHERE id = ?", (password_hash, teacher_id)
-        )
-        self.conn.commit()
-
-    def rename_teacher(self, teacher_id: int, full_name: str) -> bool:
-        full_name = (full_name or "").strip()
-
-        if not full_name:
-            return False
-
-        self.conn.execute("UPDATE teachers SET full_name = ? WHERE id = ?", (full_name, teacher_id))
-        self.conn.commit()
-        return True
-
-    def delete_teacher(self, teacher_id: int) -> bool:
-        """False, если это последняя учётка.
-
-        Удаление последней учётки закрыло бы доступ к приложению: войти было
-        бы некем, а журнал и эталоны остались бы в файле базы.
-        """
-
-        if self.teacher_count() <= 1:
-            return False
-
-        self.conn.execute("DELETE FROM teachers WHERE id = ?", (teacher_id,))
-        self.conn.commit()
-        return True
 
     def get_setting(self, key: str, default=None):
         row = self.conn.execute(

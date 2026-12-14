@@ -493,44 +493,11 @@ def window(qapp, db, dialogs, launches, lessons_clean, stub_dialogs, wizard):
 
     Все модальные элементы уже заглушены фикстурами выше — окно строится без
     зависания, и ни один тест не должен звать exec() вживую.
-
-    Окно создаётся без teacher: это допустимое состояние (run() создаёт окно
-    после входа, тесты — напрямую), и привязка к учётке проверяется отдельно,
-    фикстурой logged_window.
     """
 
     from attendance_app.main_window import MainWindow
 
     main = MainWindow()
-    main.resize(1280, 820)
-    main.show()
-    qapp.processEvents()
-
-    try:
-        yield main
-    finally:
-        main.service.stop()
-        main.db.close()
-
-
-@pytest.fixture
-def teacher(db):
-    """Одна учётная преподавателя в изолированной базе."""
-
-    from attendance_app import auth
-
-    teacher_id = db.add_teacher("ivanov", "Иванов Иван Иванович", auth.hash_password("testpass"))
-
-    return db.get_teacher(teacher_id)
-
-
-@pytest.fixture
-def logged_window(qapp, db, teacher, dialogs, launches, lessons_clean, stub_dialogs, wizard):
-    """MainWindow, построенный «после входа» — с конкретным преподавателем."""
-
-    from attendance_app.main_window import MainWindow
-
-    main = MainWindow(teacher=teacher)
     main.resize(1280, 820)
     main.show()
     qapp.processEvents()
