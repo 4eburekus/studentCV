@@ -39,6 +39,24 @@ COLORS = {
 ROLE_STUDENT = Qt.ItemDataRole.UserRole
 ROLE_DATE = Qt.ItemDataRole.UserRole + 1
 
+# Ширины колонок зафиксированной части.
+#
+# NAME_WIDTH — стартовое значение: фактическая ширина пересчитывается по самому
+# длинному ФИО в _fit_name_column(). Жёсткой константы не хватает: имена вида
+# «Грушевский Максим Станиславович» требуют ~370px, а 250px резали их на
+# многоточие. NAME_MAX нужен, чтобы одно аномально длинное имя не съело половину
+# окна — сверх него включается elide.
+GROUP_WIDTH = 96
+NAME_WIDTH = 250
+NAME_MIN = 180
+NAME_MAX = 420
+DATE_WIDTH = 72
+ROW_HEIGHT = 28
+
+# Поля ячейки, которые Qt отнимает от ширины секции: 2*margin + 2*padding + буфер.
+# Без запаса QFontMetrics() говорит «влезает», а таблица всё равно режет имя.
+CELL_EXTRA = 14
+
 TIME_RE = re.compile(r"^\d{1,2}:\d{2}(:\d{2})?$")
 
 # Что пользователь может напечатать в ячейке вместо «+»/«-».
@@ -339,6 +357,7 @@ class JournalTab(QWidget):
         self.dates: list[date] = []
         self.students: list = []
         self._loading = False
+        self._syncing = False
         self._journal_id: int | None = None
 
         self._build()
@@ -428,21 +447,103 @@ class JournalTab(QWidget):
 
         return row
 
-    def _table(self) -> QTableWidget:
-        self.table = QTableWidget(0, 0)
-        self.table.setAlternatingRowColors(True)
-        self.table.verticalHeader().setVisible(False)
-        self.table.horizontalHeader().setDefaultSectionSize(72)
-        self.table.horizontalHeader().setMinimumSectionSize(44)
-        self.table.verticalHeader().setDefaultSectionSize(28)
-        self.table.setSelectionBehavior(QAbstractItemView.SelectionBehavior.SelectItems)
-        self.table.currentItemChanged.connect(self._on_select)
-        self.table.itemChanged.connect(self._on_edit)
-        self.table.itemDoubleClicked.connect(self._on_double_click)
-        self.table.setContextMenuPolicy(Qt.ContextMenuPolicy.CustomContextMenu)
-        self.table.customContextMenuRequested.connect(self._on_context_menu)
+    def _table(self) -> QWidget:
+        """Журнал: слева зафиксированные «Группа» и «ФИО», справа прокручиваемые даты.
 
-        return self.table
+        Штатной заморозки колонок в Qt нет (у QTableView отсутствуют
+        setFrozenColumns/setPinnedColumns), поэтому слева стоит вторая таблица с
+        теми же двумя колонками, а в основной они скрыты. Скрытие не трогает
+        данные — columnCount и item() остаются на месте, поэтому индексы колонок
+        и вся логика правки/выделения не меняются.
+
+        Без этого колонка ФИО стояла в режиме Stretch: Qt делил на неё остаток
+        ширины, а при 20+ датах растягивать было нечего, и ФИО сжималось до
+        минимальных 44 пикселей.
+        """
+
+        container = QWidget()
+        row = QHBoxLayout(container)
+        row.setContentsMargins(0, 0, 0, 0)
+        row.setSpacing(0)
+
+        self.names = self._panel()
+        self.table = self._grid()
+
+        row.addWidget(self.names)
+        row.addWidget(self.table, 1)
+
+        self._link_scrolling()
+
+        return container
+
+    def _panel(self) -> QTableWidget:
+        """Левая часть: две колонки, фиксированная ширина, без своей прокрутки."""
+
+        panel = QTableWidget(0, 2)
+        panel.setAlternatingRowColors(True)
+        panel.verticalHeader().setVisible(False)
+        panel.setSelectionBehavior(QAbstractItemView.SelectionBehavior.SelectRows)
+        panel.setSelectionMode(QAbstractItemView.SelectionMode.SingleSelection)
+        panel.setEditTriggers(QAbstractItemView.EditTrigger.NoEditTriggers)
+        panel.setFocusPolicy(Qt.FocusPolicy.NoFocus)
+        panel.setHorizontalScrollBarPolicy(Qt.ScrollBarPolicy.ScrollBarAlwaysOff)
+        panel.setVerticalScrollMode(QAbstractItemView.ScrollMode.ScrollPerItem)
+
+        header = panel.horizontalHeader()
+        header.setSectionResizeMode(QHeaderView.ResizeMode.Fixed)
+        header.setStretchLastSection(False)
+
+        panel.setColumnWidth(0, GROUP_WIDTH)
+        panel.setColumnWidth(1, NAME_WIDTH)
+        panel.verticalHeader().setDefaultSectionSize(ROW_HEIGHT)
+
+        panel.setFixedWidth(
+            GROUP_WIDTH + NAME_WIDTH + 2 * panel.frameWidth() + 2
+        )
+
+        panel.itemDoubleClicked.connect(self._on_panel_click)
+        panel.setContextMenuPolicy(Qt.ContextMenuPolicy.CustomContextMenu)
+        panel.customContextMenuRequested.connect(self._on_panel_menu)
+        panel.currentCellChanged.connect(self._on_panel_current)
+
+        return panel
+
+    def _grid(self) -> QTableWidget:
+        """Правая часть: колонки с датами, горизонтальная прокрутка."""
+
+        table = QTableWidget(0, 0)
+        table.setAlternatingRowColors(True)
+        table.verticalHeader().setVisible(False)
+        table.horizontalHeader().setDefaultSectionSize(DATE_WIDTH)
+        table.horizontalHeader().setMinimumSectionSize(DATE_WIDTH)
+        table.verticalHeader().setDefaultSectionSize(ROW_HEIGHT)
+        table.setVerticalScrollMode(QAbstractItemView.ScrollMode.ScrollPerItem)
+        table.setSelectionBehavior(QAbstractItemView.SelectionBehavior.SelectItems)
+        table.currentItemChanged.connect(self._on_select)
+        table.itemChanged.connect(self._on_edit)
+        table.itemDoubleClicked.connect(self._on_double_click)
+        table.setContextMenuPolicy(Qt.ContextMenuPolicy.CustomContextMenu)
+        table.customContextMenuRequested.connect(self._on_context_menu)
+
+        return table
+
+    def _link_scrolling(self) -> None:
+        """Прокрутка панели следует за таблицей дат.
+
+        Прокрутка построчная (ScrollPerItem), поэтому значение полосы — номер
+        строки, и таблицы не разъезжаются из-за разницы в высоте вьюпортов.
+        """
+
+        left = self.names.verticalScrollBar()
+        right = self.table.verticalScrollBar()
+
+        left.valueChanged.connect(lambda value: self._follow(right, value))
+        right.valueChanged.connect(lambda value: self._follow(left, value))
+
+    def _follow(self, bar, value: int) -> None:
+        # setValue не эмитит valueChanged, если значение уже такое, — рекурсии нет.
+        if bar.value() != value:
+            bar.setValue(value)
 
     def _legend(self) -> QLabel:
         legend = QLabel(
@@ -767,8 +868,66 @@ class JournalTab(QWidget):
 
         self.table.setCurrentCell(row, column)
         self._on_select(self.table.item(row, column), None)
+        self._sync_panel_selection(row)
 
     def _fill_table(self, students, dates, cells) -> None:
+        self._syncing = True
+
+        try:
+            self._fill_names(students)
+            self._fill_grid(students, dates, cells)
+        finally:
+            self._syncing = False
+
+    def _fit_name_column(self, students) -> int:
+        """Ширина колонки ФИО по самому длинному имени.
+
+        Считаем по содержимому, а не держим константу: 250px хватало для
+        «Иванов Иван Иванович», но резали «Грушевский Максим Станиславович».
+        Верхняя граница NAME_MAX оставляет место датам — сверх неё Qt поставит
+        многоточие, и это единственный случай, когда имя не читается целиком.
+        """
+
+        from PySide6.QtGui import QFontMetrics
+
+        metrics = QFontMetrics(self.names.font())
+        widest = max(
+            (metrics.horizontalAdvance(student["full_name"]) for student in students),
+            default=0,
+        )
+
+        return min(NAME_MAX, max(NAME_MIN, widest + CELL_EXTRA))
+
+    def _fill_names(self, students) -> None:
+        """Зафиксированная часть: те же «Группа» и «ФИО», что и в начале таблицы."""
+
+        self.names.blockSignals(True)
+        self.names.clearContents()
+        self.names.setRowCount(len(students))
+        self.names.setHorizontalHeaderLabels(["Группа", "ФИО"])
+
+        width = self._fit_name_column(students)
+        self.names.setColumnWidth(1, width)
+        self.names.setFixedWidth(
+            GROUP_WIDTH + width + 2 * self.names.frameWidth() + 2
+        )
+
+        for row, student in enumerate(students):
+            group = QTableWidgetItem(student["group_number"])
+            group.setFlags(Qt.ItemFlag.ItemIsEnabled | Qt.ItemFlag.ItemIsSelectable)
+            group.setData(ROLE_STUDENT, student["id"])
+
+            name = QTableWidgetItem(student["full_name"])
+            name.setFlags(Qt.ItemFlag.ItemIsEnabled | Qt.ItemFlag.ItemIsSelectable)
+            name.setData(ROLE_STUDENT, student["id"])
+            name.setToolTip(self._student_tooltip(student))
+
+            self.names.setItem(row, 0, group)
+            self.names.setItem(row, 1, name)
+
+        self.names.blockSignals(False)
+
+    def _fill_grid(self, students, dates, cells) -> None:
         self.table.blockSignals(True)
         self.table.clear()
 
@@ -802,8 +961,12 @@ class JournalTab(QWidget):
                 cell = cells.get((student["id"], day.isoformat()))
                 self.table.setItem(row, column, self._cell_item(student["id"], day, cell))
 
-        self.table.resizeColumnToContents(0)
-        self.table.horizontalHeader().setSectionResizeMode(1, QHeaderView.ResizeMode.Stretch)
+        # Первая пара колонок живёт в зафиксированной панели. Скрываем, а не
+        # удаляем: тогда индексы колонок-дат не меняются и вся логика правки,
+        # выделения и перехода к эталону остаётся как была.
+        self.table.setColumnHidden(0, True)
+        self.table.setColumnHidden(1, True)
+
         self.table.blockSignals(False)
 
     def _student_tooltip(self, student) -> str:
@@ -831,6 +994,50 @@ class JournalTab(QWidget):
             return
 
         self.window.open_reference(student_id)
+
+    def _on_panel_click(self, item) -> None:
+        """Двойной клик по ФИО в зафиксированной колонке — тот же переход к эталону."""
+
+        if item is not None:
+            self._on_double_click(item)
+
+    def _on_panel_menu(self, position) -> None:
+        item = self.names.itemAt(position)
+
+        if item is None:
+            return
+
+        student_id = item.data(ROLE_STUDENT)
+
+        if student_id is not None:
+            self.window.reference_menu(student_id, self.names.viewport().mapToGlobal(position))
+
+    def _on_panel_current(self, row, _column, _previous_row, _previous_column) -> None:
+        """Клик по ФИО слева выделяет всю строку и справа, иначе правая часть
+        остаётся без текущей ячейки и «Применить» не знает, куда писать."""
+
+        if self._syncing or row < 0 or row >= self.table.rowCount():
+            return
+
+        self._syncing = True
+
+        try:
+            column = self.table.currentColumn()
+            self.table.setCurrentCell(row, column if column >= 2 else 2)
+        finally:
+            self._syncing = False
+
+    def _sync_panel_selection(self, row: int) -> None:
+        if self._syncing or row < 0:
+            return
+
+        self._syncing = True
+
+        try:
+            if row < self.names.rowCount():
+                self.names.setCurrentCell(row, 1)
+        finally:
+            self._syncing = False
 
     def _on_context_menu(self, position) -> None:
         item = self.table.itemAt(position)
@@ -958,6 +1165,7 @@ class JournalTab(QWidget):
             f"{name} — {day.strftime('%d.%m.%Y')}: "
             f"{config.STATUS_NAMES.get(status, status)}{manual}"
         )
+        self._sync_panel_selection(current.row())
 
     def _on_edit(self, item: QTableWidgetItem) -> None:
         """Ручной ввод прямо в ячейку."""
