@@ -68,6 +68,60 @@ def cv2_const(name: str) -> int:
     return getattr(cv2, name)
 
 
+def test_cameras_are_discovered_and_switchable(db, isolated_paths):
+    """Список камер и переключение на ходу — то, что двойником не проверить.
+
+    Индексы Windows выдаёт подряд, но какие из них реально открываются, узнаётся
+    только пробным открытием конкретного железа.
+    """
+
+    from attendance_app import cv_service
+    from attendance_app.cv_service import RecognitionService
+
+    found = cv_service.find_cameras()
+
+    if len(found) < 2:
+        pytest.skip(f"нужны две камеры, найдено {len(found)} (возможно, одну держит приложение)")
+
+    first, second = found[0].index, found[1].index
+
+    service = RecognitionService(db)
+    frames: list = []
+    service.on_frame = frames.append
+
+    try:
+        assert service.start(first), service.failed
+
+        # start() только поднимает поток: первый кадр приходит через секунду-другую.
+        deadline = time.time() + 15
+
+        while not frames and time.time() < deadline:
+            time.sleep(0.2)
+
+        assert service.running and frames, "поток кадров не идёт"
+        assert service.camera_size, "размер кадра не определён из живого кадра"
+
+        before = len(frames)
+        service.set_camera(second)
+        deadline = time.time() + 15
+
+        while service.camera_index != second and time.time() < deadline:
+            time.sleep(0.2)
+
+        assert service.camera_index == second, "выбранная камера не применилась"
+        assert service.running and service.failed is None, f"поток умер: {service.failed}"
+        assert len(frames) > before, "после переключения кадры не идут"
+
+        # Занятая нашим же приложением камера не должна лезть в перебор: иначе она
+        # на время опроса пропала бы из списка как «недоступная».
+        rescan = cv_service.find_cameras(skip=service.camera_index)
+        assert service.camera_index not in [camera.index for camera in rescan]
+    finally:
+        service.stop()
+
+    assert service.camera is None and service.camera_backend is None
+
+
 def test_recognition_marks_real_face(db, seeded, face_processor, isolated_paths, lessons_clean, test_photos):
     """Полный путь с настоящей камерой: кадр -> узнавание -> отметка в журнале.
 

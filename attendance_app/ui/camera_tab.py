@@ -2,6 +2,8 @@
 
 from __future__ import annotations
 
+import threading
+import time
 from datetime import date, datetime
 
 from PySide6.QtCore import Qt, QTimer
@@ -15,7 +17,6 @@ from PySide6.QtWidgets import (
     QLabel,
     QPushButton,
     QSlider,
-    QSpinBox,
     QSplitter,
     QSizePolicy,
     QTableWidget,
@@ -24,7 +25,7 @@ from PySide6.QtWidgets import (
     QWidget,
 )
 
-from .. import config
+from .. import config, cv_service
 
 COLORS = {status: QColor(value) for status, value in config.COLORS.items()}
 
@@ -49,9 +50,20 @@ class CameraTab(QWidget):
         self._events: list[dict] = []
         self._fps = 0.0
         self._faces = 0
+        # Результаты поиска камер приходят из потока: GUI трогать cv2 нельзя,
+        # открытие устройства стоит секунды и окно замерло бы без ответа.
+        self._found_cameras: list = []
+        self._scan_results: list = []
+        self._scanning = False
+        self._last_scan = 0.0
 
         self._build()
         self._show_providers()
+        self._fill_cameras()
+
+        self._scan_timer = QTimer(self)
+        self._scan_timer.setInterval(200)
+        self._scan_timer.timeout.connect(self._drain_scan)
 
         # Кадры приходят из потока камеры; рисуем их не чаще, чем экран успевает.
         self._timer = QTimer(self)
@@ -113,17 +125,21 @@ class CameraTab(QWidget):
 
         row.addWidget(QLabel("Камера:"))
 
+        # Список заполняется реальными устройствами (см. _fill_cameras): номера
+        # камер Windows выдаёт подряд, но какие из них заняты или существуют —
+        # узнаётся только пробным открытием.
         self.camera_box = QComboBox()
-        self.camera_box.setMinimumWidth(90)
-        for index in range(4):
-            self.camera_box.addItem(f"№{index}", index)
+        self.camera_box.setMinimumWidth(150)
+        self.camera_box.activated.connect(self._on_camera_selected)
         row.addWidget(self.camera_box)
 
-        self.camera_index = QSpinBox()
-        self.camera_index.setRange(0, 12)
-        self.camera_index.setValue(int(self.db.get_setting("camera_index", config.DEFAULT_CAMERA_INDEX)))
-        self.camera_index.valueChanged.connect(lambda value: self.camera_box.setCurrentIndex(value % 4))
-        row.addWidget(self.camera_index)
+        self.scan_button = QPushButton("Обновить")
+        self.scan_button.setToolTip(
+            "Заново опросить устройства. Нужно, если камеру подключили, "
+            "не перезапуская приложение."
+        )
+        self.scan_button.clicked.connect(lambda: self._scan_cameras(manual=True))
+        row.addWidget(self.scan_button)
 
         row.addWidget(QLabel("Вычисления:"))
 
@@ -261,6 +277,131 @@ class CameraTab(QWidget):
         names = ", ".join(item.replace("ExecutionProvider", "") for item in available) or "нет данных"
         self.provider_label.setText(names)
 
+    # ------------------------------------------------------------------ #
+    # Выбор камеры
+    # ------------------------------------------------------------------ #
+
+    def _fill_cameras(self) -> None:
+        """Заполняет список найденными камерами, сохраняя текущую выбранной."""
+
+        current = self.camera_box.currentData()
+        remembered = int(self.db.get_setting("camera_index", config.DEFAULT_CAMERA_INDEX))
+        wanted = self.service.camera_index if self.service.running else current
+        wanted = remembered if wanted is None else int(wanted)
+
+        self.camera_box.blockSignals(True)
+        self.camera_box.clear()
+
+        if not self._found_cameras:
+            # Ни одна камера не открылась: показываем сохранённый индекс, иначе
+            # пользователю не из чего выбирать, а запуск всё равно возможен.
+            self.camera_box.addItem("камеры не найдены", None)
+            self.camera_box.addItem(f"#{remembered} (проверить)", remembered)
+            self.camera_box.setCurrentIndex(1)
+        else:
+            for camera in self._found_cameras:
+                self.camera_box.addItem(camera.title, camera.index)
+
+            position = self.camera_box.findData(wanted)
+
+            if position < 0:
+                # Текущая камера может быть занята другим приложением и не
+                # открыться при опросе — терять её из списка нельзя.
+                self.camera_box.addItem(f"#{wanted} (не отвечает)", wanted)
+                position = self.camera_box.count() - 1
+
+            self.camera_box.setCurrentIndex(position)
+
+        self.camera_box.blockSignals(False)
+
+    def _scan_cameras(self, manual: bool = False) -> None:
+        """Опрашивает устройства в фоне: открытие камеры стоит ~1 с на индекс.
+
+        В GUI-потоке такой перебор подвешивает окно, поэтому результат кладётся
+        в очередь, а список обновляет таймер.
+        """
+
+        if self._scanning:
+            return
+
+        now = time.monotonic()
+
+        if not manual and now - self._last_scan < config.CAMERA_SCAN_COOLDOWN:
+            return
+
+        self._scanning = True
+        self._last_scan = now
+        self.scan_button.setEnabled(False)
+        self.scan_button.setText("Поиск…")
+
+        # Индекс занятой нами камеры не проверяем: своё же устройство откроется
+        # как «занято», и активная камера пропала бы из списка.
+        busy = self.service.camera_index if self.service.running else None
+
+        def worker() -> None:
+            found = cv_service.find_cameras(skip=busy)
+
+            self._scan_results.append((found, busy))
+
+        threading.Thread(target=worker, name="camera-scan", daemon=True).start()
+
+    def _drain_scan(self) -> None:
+        results, self._scan_results = self._scan_results, []
+
+        if not results:
+            return
+
+        found, busy = results[-1]
+
+        # Камеру, открытую нашим приложением, скан пропускает (иначе она выглядела
+        # бы недоступной) — возвращаем её в список под своим текущим индексом.
+        known = {camera.index for camera in found}
+
+        if busy is not None and busy not in known:
+            found.append(cv_service.CameraInfo(busy, None, None))
+            found.sort(key=lambda camera: camera.index)
+
+        self._found_cameras = found
+        self._scanning = False
+        self.scan_button.setEnabled(True)
+        self.scan_button.setText("Обновить")
+        self._fill_cameras()
+
+        if not found:
+            self.window.set_status("Камеры не найдены: проверьте подключение и другие приложения")
+        else:
+            self.window.set_status(
+                "Доступно камер: " + ", ".join(f"#{camera.index}" for camera in found)
+            )
+
+    def _on_camera_selected(self, position: int) -> None:
+        index = self.camera_box.itemData(position)
+
+        if index is None:
+            self._scan_cameras(manual=True)
+            return
+
+        self.service.set_camera(int(index))
+
+        if self.service.running:
+            self.window.set_status(f"Переключаю камеру на #{index}…")
+        else:
+            self.window.set_status(f"Следующий запуск — камера #{index}")
+
+    def showEvent(self, event) -> None:
+        super().showEvent(event)
+        self._scan_timer.start()
+
+        # Список камер протухает: устройство могли подключить или отключить, пока
+        # вкладка была закрыта. Обновляемся при входе на вкладку, но не чаще,
+        # чем раз в CAMERA_SCAN_COOLDOWN — перебор индексов не бесплатен.
+        if not self._found_cameras or time.monotonic() - self._last_scan > config.CAMERA_SCAN_COOLDOWN:
+            self._scan_cameras()
+
+    def hideEvent(self, event) -> None:
+        super().hideEvent(event)
+        self._scan_timer.stop()
+
     def _on_mode(self) -> None:
         mode = self.mode_box.currentData()
         self.service.set_compute_mode(mode)
@@ -268,8 +409,14 @@ class CameraTab(QWidget):
         self.window.set_status(f"Режим вычислений: {description} ({', '.join(providers)})")
 
     def _on_start(self) -> None:
-        index = int(self.camera_index.value())
+        index = self.camera_box.currentData()
 
+        if index is None:
+            self.window.set_status("Сначала выберите камеру: нажмите «Обновить»")
+            self._scan_cameras(manual=True)
+            return
+
+        index = int(index)
         self.stats_label.setText("Запуск…")
         self.window.set_status(f"Запускаю камеру {index} (модель грузится при первом запуске)…")
 
@@ -281,11 +428,27 @@ class CameraTab(QWidget):
         if self.service.start(index):
             self.start_button.setEnabled(False)
             self.stop_button.setEnabled(True)
-            self.camera_box.setCurrentIndex(index % 4)
-            self.window.set_status(f"Камера {index} запущена, эталонов: {len(self.service.gallery)}")
+            self._sync_camera_box()
+            self.window.set_status(
+                f"Камера {index} запущена ({self.service.camera_backend}), "
+                f"эталонов: {len(self.service.gallery)}"
+            )
         else:
             self.stats_label.setText("Камера недоступна")
+            position = self.camera_box.findData(index)
+
+            if position >= 0:
+                self.camera_box.setItemText(position, f"#{index} (занята или не отвечает)")
+
             self._timer.stop()
+
+    def _sync_camera_box(self) -> None:
+        """Ставит в список ту камеру, которая реально работает."""
+
+        position = self.camera_box.findData(self.service.camera_index)
+
+        if position >= 0:
+            self.camera_box.setCurrentIndex(position)
 
     def _on_stop(self) -> None:
         self.service.stop()

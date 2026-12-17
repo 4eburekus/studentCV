@@ -39,3 +39,5 @@ venv/
 /manifest.txt
 
 /my_checks
+/frontend
+/Инструкции для работы агента в больших проектах.md

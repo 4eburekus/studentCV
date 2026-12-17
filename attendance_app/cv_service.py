@@ -39,6 +39,132 @@ class FrameResult:
     faces: int
 
 
+# Порядок перебора бэкендов. DirectShow первым: он даёт индексы, которыми Windows
+# нумерует камеры в приложениях, и промах по несуществующему индексу стоит ~0 мс.
+# MSMF и ANY догоняют устройства, которые DirectShow не видит.
+CAMERA_BACKENDS = (
+    ("DirectShow", "CAP_DSHOW"),
+    ("MSMF", "CAP_MSMF"),
+    ("авто", "CAP_ANY"),
+)
+
+
+def _backend(name: str):
+    """Константа cv2 по имени: в другой сборке OpenCV её может не быть."""
+
+    return getattr(cv2, name, None)
+
+
+def open_camera(index: int) -> tuple[object, str] | tuple[None, None]:
+    """Открывает камеру, перебирая бэкенды. Возвращает (capture, имя бэкенда).
+
+    Один бэкенд умеет проваливаться на устройстве, которое другой открывает без
+    вопросов, поэтому «камеры нет» мы говорим только после полного перебора.
+    """
+
+    for label, constant in CAMERA_BACKENDS:
+        backend = _backend(constant)
+
+        try:
+            camera = (cv2.VideoCapture(index) if backend is None
+                      else cv2.VideoCapture(index, backend))
+        except Exception:  # noqa: BLE001 — редкие бэкенды бросают на открытии
+            continue
+
+        if camera.isOpened():
+            return camera, label
+
+        camera.release()
+
+    return None, None
+
+
+@dataclass
+class CameraInfo:
+    """Камера, найденная пробным открытием: индекс и размер реального кадра."""
+
+    index: int
+    width: int
+    height: int
+
+    @property
+    def title(self) -> str:
+        if not self.width:
+            return f"#{self.index} (работает)"
+
+        return f"#{self.index} · {self.width}×{self.height}"
+
+
+def probe_camera(index: int) -> CameraInfo | None:
+    """Живая ли камера по индексу: открывается и отдаёт непустой кадр.
+
+    isOpened() сам по себе врёт — устройство может открыться и не отдать ни
+    одного кадра, если его уже держит другое приложение. Размер берём из кадра,
+    а не из CAP_PROP: свойства у виртуальных камер (iVCam) отдают чужие значения.
+    """
+
+    camera, _ = open_camera(index)
+
+    if camera is None:
+        return None
+
+    try:
+        # Первые кадры у некоторых камер пустые, даём несколько попыток.
+        for _ in range(3):
+            ok, frame = camera.read()
+
+            if ok and frame is not None and frame.size:
+                height, width = frame.shape[0], frame.shape[1]
+
+                return CameraInfo(index, width, height)
+    finally:
+        camera.release()
+
+    return None
+
+
+def find_cameras(
+    limit: int | None = None,
+    gap: int | None = None,
+    skip: int | None = None,
+) -> list[CameraInfo]:
+    """Камеры, реально доступные на этом устройстве.
+
+    Windows не отдаёт список камер без COM-перечисления, зато нумерует их подряд,
+    поэтому перебираем индексы пробным открытием. После двух пустых индексов
+    подряд останавливаемся: дальше камеры быть не может, а каждое промахнувшееся
+    открытие стоит времени.
+
+    skip — индекс, уже открытый нашим приложением: трогать его нельзя, иначе
+    активная камера на время опроса пропала бы из потока кадров.
+    """
+
+    limit = config.CAMERA_SCAN_LIMIT if limit is None else limit
+    gap = config.CAMERA_SCAN_GAP if gap is None else gap
+
+    found: list[CameraInfo] = []
+    misses = 0
+
+    for index in range(limit):
+        if index == skip:
+            continue
+
+        camera = probe_camera(index)
+
+        if camera is None:
+            misses += 1
+
+            if misses >= gap:
+                break
+
+            continue
+
+        misses = 0
+        found.append(camera)
+
+    return found
+
+
 class ReferenceLoader:
     """Эталоны из папки с фотографиями: эмбеддинги кэшируются в БД.
 
@@ -208,10 +334,18 @@ class RecognitionService:
         self._other_group: set[int] = set()
 
         self.camera_index = int(db.get_setting("camera_index", config.DEFAULT_CAMERA_INDEX))
+        # Как открылась камера (DirectShow/MSMF/авто) — это видно на вкладке,
+        # потому что на одном устройстве один бэкенд работает, а другой нет.
+        self.camera_backend: str | None = None
+        # Реальный размер кадра активной камеры: свойства устройства (CAP_PROP_*)
+        # у виртуальных камер врут, поэтому берём из первого полученного кадра.
+        self.camera_size: tuple[int, int] | None = None
 
         self._thread: threading.Thread | None = None
         self._stop = threading.Event()
         self._lock = threading.Lock()
+        # Индекс, на который просим переключиться; обрабатывается потоком камеры.
+        self._pending_camera: int | None = None
         # Ключ (journal_id, student_id): один студент отмечается отдельно в
         # каждом журнале своей группы, иначе второй журнал той же группы был бы пуст.
         self._marked_today: set[tuple[int, int]] = set()
@@ -351,17 +485,20 @@ class RecognitionService:
 
         index = self.camera_index if camera_index is None else int(camera_index)
 
-        camera = cv2.VideoCapture(index)
+        camera, backend = open_camera(index)
 
-        if not camera.isOpened():
+        if camera is None:
             self._status(f"Камера {index} не открывается")
             return False
 
-        camera.set(cv2.CAP_PROP_FRAME_WIDTH, 1280)
-        camera.set(cv2.CAP_PROP_FRAME_HEIGHT, 720)
+        camera.set(cv2.CAP_PROP_FRAME_WIDTH, config.CAMERA_WIDTH)
+        camera.set(cv2.CAP_PROP_FRAME_HEIGHT, config.CAMERA_HEIGHT)
 
         self.camera = camera
         self.camera_index = index
+        self.camera_backend = backend
+        self.camera_size = None
+        self._pending_camera = None
         self.db.set_setting("camera_index", index)
 
         self._stop.clear()
@@ -383,7 +520,33 @@ class RecognitionService:
             self.camera.release()
             self.camera = None
 
+        self.camera_backend = None
+        self.camera_size = None
+        self._pending_camera = None
         self._status("Камера остановлена")
+
+    def set_camera(self, index: int) -> bool:
+        """Переключает камеру, не останавливая распознавание.
+
+        Просьба кладётся в поле, а capture пересоздаёт поток камеры: открывать
+        устройство из GUI-потока нельзя — на живой камере это секунды, и окно
+        застыло бы без ответа. Возвращает False, если камера не открылась,
+        при этом старая продолжает работать.
+        """
+
+        index = int(index)
+
+        if index == self.camera_index and self.running:
+            return True
+
+        if not self.running:
+            self.camera_index = index
+            self.db.set_setting("camera_index", index)
+            return True
+
+        self._pending_camera = index
+
+        return True
 
     @property
     def running(self) -> bool:
@@ -487,11 +650,48 @@ class RecognitionService:
             if write_db is not None:
                 write_db.close()
 
+    def _switch_camera(self) -> None:
+        """Пересоздаёт capture на запрошенный индекс. Выполняется в потоке камеры."""
+
+        index, self._pending_camera = self._pending_camera, None
+        camera, backend = open_camera(index)
+
+        if camera is None:
+            self._status(f"Камера {index} не открылась, осталась {self.camera_index}")
+            self.camera_backend = f"ошибка: камера {index} не открылась"
+            return
+
+        camera.set(cv2.CAP_PROP_FRAME_WIDTH, config.CAMERA_WIDTH)
+        camera.set(cv2.CAP_PROP_FRAME_HEIGHT, config.CAMERA_HEIGHT)
+
+        old, self.camera = self.camera, camera
+
+        if old is not None:
+            old.release()
+
+        self.camera_index = index
+        self.camera_backend = backend
+        self.camera_size = None
+        # Пишем через write_db: это соединение потока камеры. self.db создано в
+        # GUI-потоке, и SQLite запрещает трогать его из другого — падение здесь
+        # убило бы весь поток распознавания.
+        (self.write_db or self.db).set_setting("camera_index", index)
+        # Лица со старой камеры к новой не относятся: без сброса висели бы
+        # подписи человека, который уже вышел из кадра.
+        self._reset_tracking()
+        self._status(f"Камера {index} ({backend})")
+
     def _frames_loop(self, previous: float) -> None:
         while not self._stop.is_set():
             started = time.time()
 
+            if self._pending_camera is not None:
+                self._switch_camera()
+
             ok, frame = self.camera.read()
+
+            if self.camera_size is None and ok and frame is not None and frame.size:
+                self.camera_size = (frame.shape[1], frame.shape[0])
 
             if not ok:
                 self._status("Камера отдала пустой кадр — останавливаюсь")
@@ -656,6 +856,17 @@ class RecognitionService:
     @staticmethod
     def _bbox(face) -> tuple[int, int, int, int]:
         return tuple(int(value) for value in face.bbox[:4])
+
+    def _reset_tracking(self) -> None:
+        """Забывает распознавания прошлого кадра. Кадр с другой камеры к ним
+        отношения не имеет: рамки не пересекаются, и подпись человека, который
+        уже вышел, висела бы до следующего интервала распознавания."""
+
+        with self._lock:
+            self._cached = []
+
+        self._last_recognition = 0.0
+        self._fps = 0.0
 
     def _link(self, faces, cached: list[dict]) -> list[dict | None]:
         """Разносит прошлые результаты по текущим лицам по пересечению рамок."""
