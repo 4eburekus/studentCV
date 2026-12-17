@@ -83,8 +83,11 @@ PHOTO_KEY_RE = re.compile(
 
 @pytest.fixture(scope="module")
 def client() -> httpx.Client:
-    # Заголовок обязателен: /api/v1/* требуют представления (сейчас - заглушка,
-    # проверяется НАЛИЧИЕ заголовка, а не подлинность токена). Без него - 401.
+    # Заголовок обязателен: /api/v1/* требуют представления. Значение выбрано
+    # НЕ формата JWT, поэтому оно уходит в dev-ветку get_current_teacher и
+    # резолвится в AUTH_STUB_LOGIN - так весь набор ходит одним преподавателем,
+    # не проходя настоящий вход. Подписанный токен дал бы того же учителя через
+    # claim sub; строка формата JWT с неверной подписью получила бы 401.
     # /healthz живёт вне авторизации, лишний заголовок там безвреден.
     with httpx.Client(
         base_url=BASE_URL,
@@ -319,6 +322,20 @@ def db_call(fn):
     return asyncio.run(main())
 
 
+def my_discipline_id(client: httpx.Client) -> int:
+    """Дисциплина ТОГО преподавателя, под кем авторизован клиент.
+
+    Раньше бралась первая попавшаяся (/disciplines?limit=1 или /lessons?limit=1).
+    После того как журналы стали видны только владельцу, это перестало работать
+    двояко: тест получал 404 на чужую пару, а список «первой» зависел от того,
+    какие мусорные дисциплины оставили прошлые прогоны. /disciplines/mine берёт
+    учителя из токена, поэтому пара гарантированно своя.
+    """
+    items = client.get("/api/v1/disciplines/mine").json()["items"]
+    assert items, "у текущего преподавателя нет дисциплин - выполните db.seeds"
+    return items[0]["discipline_id"]
+
+
 def make_lesson_group(client: httpx.Client) -> dict:
     """Своя пара со СВОЕЙ группой на завтра - фундамент тестов посещаемости.
 
@@ -336,37 +353,33 @@ def make_lesson_group(client: httpx.Client) -> dict:
       ни при каком времени суток - тесты не зависят от часового пояса и от
       того, когда их запустили.
 
-    Пишем в БД напрямую, а не через API: расписание ведётся отдельным контуром,
-    POST /lessons в этом срезе нет (см. LessonRead в app/schemas/lesson.py).
+    Создаётся через POST /lessons, а не прямой вставкой в БД: этот вход
+    проверяет, что дисциплина принадлежит автору запроса. Прямая вставка эту
+    проверку обходила бы и не покрыва бы её ничем.
     """
-    from datetime import date, time
+    from datetime import date
 
-    from db.models import Lesson
-
-    base = first_lesson_any(client)
+    discipline_id = my_discipline_id(client)
     group = unique_group()
     lesson_date = date.today() + timedelta(days=1)
 
-    async def create(s) -> int:
-        lesson = Lesson(
-            discipline_id=base["discipline_id"],
-            group_number=group,
-            # Завтра: пара не может истечь ни при каком времени суток, поэтому
-            # фоновое закрытие до неё не доберётся никогда.
-            lesson_date=lesson_date,
-            start_time=time(8, 30),
-            end_time=time(10, 0),
-        )
-        s.add(lesson)
-        await s.commit()
-        return lesson.id
-
-    lesson_id = db_call(create)
+    r = client.post(
+        "/api/v1/lessons",
+        json={
+            "discipline_id": discipline_id,
+            "group_number": group,
+            "lesson_date": str(lesson_date),
+            "start_time": "08:30",
+            "end_time": "10:00",
+        },
+    )
+    assert r.status_code == 201, r.text
+    body = r.json()
     return {
-        "id": lesson_id,
-        "discipline_id": base["discipline_id"],
+        "id": body["id"],
+        "discipline_id": discipline_id,
         "group_number": group,
-        "lesson_date": (date.today() + timedelta(days=1)).isoformat(),
+        "lesson_date": str(lesson_date),
         "start_time": "08:30",
         "end_time": "10:00",
         "closed_at": None,

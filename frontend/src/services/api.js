@@ -1,10 +1,12 @@
 // src/services/api.js
 const BASE_URL = 'http://127.0.0.1:8000/api/v1';
 
-// Токен входа (POST /auth/login). Фолбэк 'dev' оставлен намеренно: backend в
-// dev принимает и его (сервисный токен CV-процесса), поэтому страница живёт и
-// до входа, а 401 получает только при полностью отсутствующем заголовке.
-const getToken = () => localStorage.getItem('token') || 'dev';
+// Токен входа (POST /auth/login). Фолбэка 'dev' больше нет: с ним запрос без
+// входа уходил под сервисным токеном CV-процесса, а тот резолвится в
+// AUTH_STUB_LOGIN - то есть незалогиненная вкладка видела журналы первого
+// преподавателя. Отсутствие токена теперь означает отсутствие прав: заголовок
+// не отправляется, сервер отвечает 401, а обработчик ниже сбрасывает сессию.
+const getToken = () => localStorage.getItem('token');
 
 export class ApiError extends Error {
   constructor(status, detail, raw) {
@@ -16,7 +18,11 @@ export class ApiError extends Error {
 }
 
 async function request(path, { method = 'GET', body, isForm = false } = {}) {
-  const headers = { Authorization: `Bearer ${getToken()}` };
+  const token = getToken();
+  // Authorization добавляется только при наличии токена: пустой `Bearer `
+  // сервер отверг бы как 401, и без входа это выглядело бы сломанным API,
+  // а не отсутствием сессии.
+  const headers = token ? { Authorization: `Bearer ${token}` } : {};
   if (!isForm && body !== undefined) headers['Content-Type'] = 'application/json';
 
   const res = await fetch(`${BASE_URL}${path}`, {
@@ -88,8 +94,11 @@ export const deletePhoto = (id) => request(`/photos/${id}`, { method: 'DELETE' }
 // байты тянем тем же клиентом и отдаём blob URL. Отзывать его должен тот, кто
 // создал: см. releasePhotoUrl.
 export const getPhotoBlob = async (photoId) => {
+  // Заголовок добавляется только при наличии токена - как в request(): после
+  // смены getToken() (убран фолбэк 'dev') здесь ушёл бы `Bearer null`.
+  const token = getToken();
   const res = await fetch(`${BASE_URL}/photos/${photoId}/content`, {
-    headers: { Authorization: `Bearer ${getToken()}` },
+    headers: token ? { Authorization: `Bearer ${token}` } : {},
   });
   if (!res.ok) {
     const text = await res.text();

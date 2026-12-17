@@ -13,7 +13,12 @@ from datetime import date
 from fastapi import APIRouter, Depends, HTTPException, Query, Response, status
 from sqlalchemy.ext.asyncio import AsyncSession
 
-from app.dependencies import Pagination, get_session, pagination_params
+from app.dependencies import (
+    Pagination,
+    get_current_teacher,
+    get_session,
+    pagination_params,
+)
 from app.api.openapi import R404, R409, R422, R503, merge, ok
 from app.schemas import attendance as schemas
 from app.services import attendance as attendance_service
@@ -103,6 +108,7 @@ async def register_event(
 async def close_lesson(
     lesson_id: int,
     session: AsyncSession = Depends(get_session),
+    teacher=Depends(get_current_teacher),
 ) -> schemas.LessonClosure:
     """Завершить пару: проставить ABSENT активным студентам группы без отметки.
 
@@ -115,9 +121,14 @@ async def close_lesson(
 
     200 всегда, в том числе при повторе: результат тот же, а 409 заставил бы
     фронт обрабатывать «уже закрыто» как сбой.
+
+    Чужая пара отдаёт 404: закрытие пишет строки в журнал, и без проверки
+    владелца один преподаватель проставлял бы ABSENT в чужом журнале.
     """
     try:
-        report = await attendance_service.close_lesson(session, lesson_id)
+        report = await attendance_service.close_lesson(
+            session, lesson_id, teacher_id=teacher.id
+        )
     except attendance_service.LessonNotFound as exc:
         raise HTTPException(status.HTTP_404_NOT_FOUND, str(exc)) from exc
 
@@ -135,6 +146,7 @@ async def close_lesson(
 async def get_journal(
     lesson_id: int = Query(..., ge=1, description="Пара, журнал которой нужен"),
     session: AsyncSession = Depends(get_session),
+    teacher=Depends(get_current_teacher),
 ) -> schemas.Journal:
     """Журнал пары: кто и во сколько прошёл.
 
@@ -144,10 +156,13 @@ async def get_journal(
     и «прогулов нет, потому что все пришли» (см. §9.5 плана - ABSENT теперь
     отдельная запись, а не отсутствие строки).
     Студенты тянутся одним JOIN в сервисе - без N+1.
+
+    Видны только пары своего преподавателя (требование №11): без фильтра по
+    владелцу этот эндпоинт отдавал журнал любой пары по одному lesson_id.
     """
     try:
         lesson, discipline_name, pairs = await attendance_service.journal_for_lesson(
-            session, lesson_id
+            session, lesson_id, teacher_id=teacher.id
         )
     except attendance_service.LessonNotFound as exc:
         raise HTTPException(status.HTTP_404_NOT_FOUND, str(exc)) from exc
@@ -201,6 +216,7 @@ async def get_report(
     date_to: date = Query(..., description="Конец периода включительно"),
     discipline_id: int | None = Query(None, ge=1),
     session: AsyncSession = Depends(get_session),
+    teacher=Depends(get_current_teacher),
 ) -> schemas.AttendanceReport:
     """Матрица «пары × студенты» за период - колонки, строки, ячейки одним ответом.
 
@@ -231,6 +247,7 @@ async def get_report(
             group_number=group_number,
             date_from=date_from,
             date_to=date_to,
+            teacher_id=teacher.id,
             discipline_id=discipline_id,
         )
     except InvalidGroupNumber as exc:
@@ -295,6 +312,7 @@ async def get_report(
 async def set_attendance_record(
     payload: schemas.AttendanceRecordSet,
     session: AsyncSession = Depends(get_session),
+    teacher=Depends(get_current_teacher),
 ) -> schemas.AttendanceRecordUpdateResult:
     """Проставить отметку вручную по паре и студенту (требование №7).
 
@@ -306,6 +324,9 @@ async def set_attendance_record(
     Если запись уже есть, она перезаписывается: ключ (student_id, lesson_id)
     общий с UNIQUE и с upsert автоматики, поэтому «создать» и «исправить» -
     одна операция, а дубль невозможен.
+
+    Чужая пара - 404: без проверки владелца этот вход создавал отметку в
+    чужом журнале по одному только lesson_id (воспроизводено: 201).
     """
     try:
         record, delay, edited_at = await attendance_service.set_manual_record(
@@ -314,6 +335,7 @@ async def set_attendance_record(
             payload.student_id,
             status=payload.status,
             entry_time=payload.entry_time,
+            teacher_id=teacher.id,
         )
     except attendance_service.LessonNotFound as exc:
         raise HTTPException(status.HTTP_404_NOT_FOUND, str(exc)) from exc
@@ -341,6 +363,7 @@ async def update_attendance_record(
     record_id: int,
     payload: schemas.AttendanceRecordUpdate,
     session: AsyncSession = Depends(get_session),
+    teacher=Depends(get_current_teacher),
 ) -> schemas.AttendanceRecordUpdateResult:
     """Ручная правка отметки (требование №7, задача 3.3.1).
 
@@ -357,6 +380,11 @@ async def update_attendance_record(
 
     После правки запись помечается is_manually_edited навсегда: автоматика её
     больше не перетирает (см. условие upsert в register).
+
+    Чужая запись - 404 (требование №11). Это проверка по цепочке
+    record -> lesson -> discipline -> teacher, и LessonNotFound обязан быть
+    пойман здесь же, где RecordNotFound: без него правка чужого журнала
+    отдавала 500 вместо отказа.
     """
     try:
         record, delay, edited_at = await attendance_service.update_record(
@@ -364,8 +392,12 @@ async def update_attendance_record(
             record_id,
             status=payload.status,
             entry_time=payload.entry_time,
+            teacher_id=teacher.id,
         )
-    except attendance_service.RecordNotFound as exc:
+    except (
+        attendance_service.RecordNotFound,
+        attendance_service.LessonNotFound,
+    ) as exc:
         raise HTTPException(status.HTTP_404_NOT_FOUND, str(exc)) from exc
     except attendance_service.EntryTimeNotAllowed as exc:
         raise HTTPException(status.HTTP_422_UNPROCESSABLE_ENTITY, str(exc)) from exc
@@ -443,10 +475,17 @@ async def list_unknown_events(
     reason: DetectionReason | None = Query(None),
     page: Pagination = Depends(pagination_params),
     session: AsyncSession = Depends(get_session),
+    teacher=Depends(get_current_teacher),
 ) -> schemas.UnknownDetectionList:
-    """Журнал пропусков: какие кадры не опознаны и почему."""
+    """Журнал пропусков: какие кадры не опознаны и почему.
+
+    Только свои пары (требование №11): пропуск относится к конкретной паре, и без
+    фильтра по владелцу список показывал бы чужие кадры. Запись (POST) фильтра
+    не требует намеренно - это машинный вход CV-контура, как и /events.
+    """
     items, total = await attendance_service.list_unknown(
         session,
+        teacher_id=teacher.id,
         lesson_id=lesson_id,
         reason=reason.value if reason else None,
         offset=page.offset,
@@ -459,10 +498,13 @@ async def list_unknown_events(
 async def unknown_events_stats(
     lesson_id: int | None = Query(None, ge=1),
     session: AsyncSession = Depends(get_session),
+    teacher=Depends(get_current_teacher),
 ) -> dict[str, int]:
     """Пропуски по причинам несколькими числами - для экрана метрик.
 
     Отдельный путь, а не поля в списке: страница точности не должна тянуть все
-    кадры, чтобы показать четыре счётчика.
+    кадры, чтобы показать четыре счётчика. Считаются только свои пары.
     """
-    return await attendance_service.unknown_stats(session, lesson_id=lesson_id)
+    return await attendance_service.unknown_stats(
+        session, teacher_id=teacher.id, lesson_id=lesson_id
+    )

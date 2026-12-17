@@ -32,6 +32,29 @@ class DisciplineNotFound(Exception):
         self.discipline_id = discipline_id
 
 
+async def get_lesson_for_teacher(
+    session: AsyncSession, lesson_id: int, teacher_id: int
+) -> Lesson:
+    """Пара, только если она принадлежит преподавателю.
+
+    Владелица пары - дисциплина (lessons.teacher_id не существует), поэтому
+    проверка идёт через JOIN disciplines -> teachers.
+
+    Чужая пара отдаётся ТОЙ ЖЕ ошибкой, что и несуществующая. Разные коды
+    (403 против 404) превращают эндпоинт в счётчик чужих журналов: по нему
+    можно перебором id узнать, у кого что заведено. Для преподавателя чужого
+    журнала просто нет.
+    """
+    lesson = await session.scalar(
+        select(Lesson)
+        .join(Discipline, Discipline.id == Lesson.discipline_id)
+        .where(Lesson.id == lesson_id, Discipline.teacher_id == teacher_id)
+    )
+    if lesson is None:
+        raise LessonNotFound(lesson_id)
+    return lesson
+
+
 class InvalidLessonWindow(Exception):
     """Конец пары не позже начала.
 

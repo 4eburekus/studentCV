@@ -55,6 +55,26 @@ def discipline(client: httpx.Client, teacher: dict) -> dict:
     return r.json()
 
 
+@pytest.fixture()
+def own_discipline(client: httpx.Client) -> dict:
+    """Дисциплина ТОГО преподавателя, под кем авторизован client.
+
+    Нужна тестам, которые трогают журнал: close/journal/records проверяют
+    владелца пары (требование №11). Фикстура discipline вешает дисциплину на
+    НОВОГО учителя, под которым client не ходит, и close вернул бы 404 - не из-
+    за поломки, а потому что правило работает. id текущего учителя берётся из
+    /auth/me, а не хардкодится: в dev это AUTH_STUB_LOGIN, и менять тесты при
+    смене стаба не хочется.
+    """
+    me = client.get("/api/v1/auth/me").json()["teacher"]
+    r = client.post(
+        "/api/v1/disciplines",
+        json={"name": f"Своя {unique_suffix()}", "teacher_id": me["id"]},
+    )
+    assert r.status_code == 201, r.text
+    return r.json()
+
+
 # --- teachers ------------------------------------------------------------------
 
 
@@ -238,14 +258,16 @@ def test_lesson_room_can_be_cleared(client: httpx.Client, discipline: dict) -> N
     client.delete(f"/api/v1/lessons/{lesson_id}")
 
 
-def test_closed_lesson_cannot_be_time_shifted(client: httpx.Client, discipline: dict) -> None:
+def test_closed_lesson_cannot_be_time_shifted(
+    client: httpx.Client, own_discipline: dict
+) -> None:
     """Закрытую пару нельзя перевести в другой день; аудиторию - можно.
 
     ABSENT выставлен по старым границам, и сдвиг времени переписал бы журнал
     задним числом. Аудитория на состав журнала не влияет, поэтому разрешена.
     """
     group = unique_group()
-    created = make_lesson(client, discipline["id"], group, room="В-2").json()
+    created = make_lesson(client, own_discipline["id"], group, room="В-2").json()
     lesson_id = created["id"]
 
     # студент нужен, чтобы закрытие реально проставило ABSENT
@@ -267,14 +289,16 @@ def test_closed_lesson_cannot_be_time_shifted(client: httpx.Client, discipline: 
     client.delete(f"/api/v1/students/{student['id']}")
 
 
-def test_lesson_with_journal_cannot_be_deleted(client: httpx.Client, discipline: dict) -> None:
+def test_lesson_with_journal_cannot_be_deleted(
+    client: httpx.Client, own_discipline: dict
+) -> None:
     """Пара с записями журнала не удаляется - иначе каскад сотрёт историю.
 
     `lessons -> attendance_records` объявлен ON DELETE CASCADE, то есть база
     удалит охотно; единственная защита - этот отказ.
     """
     group = unique_group()
-    lesson_id = make_lesson(client, discipline["id"], group).json()["id"]
+    lesson_id = make_lesson(client, own_discipline["id"], group).json()["id"]
     student = client.post(
         "/api/v1/students", json={"full_name": f"Журнал {unique_suffix()}", "group_number": group}
     ).json()
@@ -288,21 +312,23 @@ def test_lesson_with_journal_cannot_be_deleted(client: httpx.Client, discipline:
     client.delete(f"/api/v1/students/{student['id']}")
 
 
-def test_discipline_with_journal_cannot_be_deleted(client: httpx.Client, discipline: dict) -> None:
+def test_discipline_with_journal_cannot_be_deleted(
+    client: httpx.Client, own_discipline: dict
+) -> None:
     """Дисциплина с записями журнала не удаляется: каскад идёт глубже.
 
     disciplines -> lessons -> attendance_records, поэтому отказ проверяет
     записи, а не только наличие пар.
     """
     group = unique_group()
-    lesson_id = make_lesson(client, discipline["id"], group).json()["id"]
+    lesson_id = make_lesson(client, own_discipline["id"], group).json()["id"]
     student = client.post(
         "/api/v1/students", json={"full_name": f"Дисц {unique_suffix()}", "group_number": group}
     ).json()
 
     assert client.post(f"/api/v1/attendance/lessons/{lesson_id}/close").status_code == 200
 
-    blocked = client.delete(f"/api/v1/disciplines/{discipline['id']}")
+    blocked = client.delete(f"/api/v1/disciplines/{own_discipline['id']}")
     assert blocked.status_code == 409, blocked.text
 
     client.delete(f"/api/v1/students/{student['id']}")

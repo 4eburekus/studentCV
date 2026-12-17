@@ -21,8 +21,10 @@ import jwt as pyjwt
 import pytest
 
 from app.core.config import get_settings
-from test_api_flow import (  # noqa: F401 - фикстуры переиспользуются
+from test_api_flow import (  # noqa: F401 - фикстуры и хелперы переиспользуются
     client,
+    make_frame_key,
+    make_lesson_group,
     make_student,
     unique_group,
     unique_suffix,
@@ -352,11 +354,14 @@ def test_report_cell_carries_record_id_for_patch(client: httpx.Client) -> None:
 
     Без поля страница не может отправить правку: PATCH принимает только id
     записи, а из lesson_id+student_id он не выводится.
-    """
-    from test_api_flow import first_lesson_any
 
-    base = first_lesson_any(client)
-    lesson = make_lesson(client, base["discipline_id"])
+    Пара берётся из make_lesson_group, а не из «первой в базе»: /report,
+    close и PATCH проверяют владелца, а первая попавшаяся дисциплина почти
+    всегда принадлежит другому учителю (в dev их сотни от прошлых прогонов).
+    """
+    from test_api_flow import make_lesson_group
+
+    lesson = make_lesson_group(client)
     student = make_student(client, group=lesson["group_number"])
 
     assert client.post(f"/api/v1/attendance/lessons/{lesson['id']}/close").status_code == 200
@@ -375,3 +380,190 @@ def test_report_cell_carries_record_id_for_patch(client: httpx.Client) -> None:
     )
     assert patched.status_code == 200, patched.text
     assert patched.json()["record"]["is_manually_edited"] is True, patched.json()
+
+
+# --- изоляция: чужой журнал недоступен ни на чтение, ни на запись -------------
+#
+# Причина этого блока - найденная заказчиком утечка: под одной учёткой были
+# видны журналы, которые эта учётка не создавала. /journal принимал любой
+# lesson_id, /report фильтровал только по группе, а close и ручные отметки
+# владелца не проверяли вовсе.
+
+
+def _foreign_lesson(auth_owner: httpx.Client) -> tuple[int, int, str]:
+    """Пара, принадлежащая ДРУГОМУ преподавателю.
+
+    Возвращает (lesson_id, owner_teacher_id, group). owner ходит отдельным
+    клиентом: «чужая» означает именно «не та, под кем идёт client».
+    """
+    me = auth_owner.get("/api/v1/auth/me").json()["teacher"]
+    disc = auth_owner.post(
+        "/api/v1/disciplines", json={"name": f"Чужое {unique_suffix()}", "teacher_id": me["id"]}
+    ).json()
+    group = unique_group()
+    lesson = auth_owner.post(
+        "/api/v1/lessons",
+        json={
+            "discipline_id": disc["id"],
+            "group_number": group,
+            "lesson_date": str(date.today() + timedelta(days=2)),
+            "start_time": "08:30",
+            "end_time": "10:00",
+        },
+    ).json()
+    auth_owner.post(
+        "/api/v1/students", json={"full_name": f"Чужой студент {unique_suffix()}", "group_number": group}
+    )
+    return lesson["id"], me["id"], group
+
+
+def test_foreign_journal_is_invisible(client: httpx.Client, teacher_account: dict) -> None:
+    """/journal чужой пары -> 404, а не 200 с данными.
+
+    Код тот же, что для несуществующей пары, намеренно: разные коды (403 vs
+    404) превращают эндпоинт в счётчик чужих журналов - по нему можно перебором
+    lesson_id узнать, у кого что заведено.
+    """
+    owner = auth_client(client, teacher_account["login"], teacher_account["password"])
+    lesson_id, _, _ = _foreign_lesson(owner)
+
+    r = client.get("/api/v1/attendance/journal", params={"lesson_id": lesson_id})
+    assert r.status_code == 404, (r.status_code, r.text[:200])
+
+    # владелец видит
+    ok = owner.get("/api/v1/attendance/journal", params={"lesson_id": lesson_id})
+    assert ok.status_code == 200, ok.text
+
+
+def test_foreign_report_is_empty(client: httpx.Client, teacher_account: dict) -> None:
+    """/report чужой группы -> пустая матрица.
+
+    Здесь 200 с нулями, а не 404: группа сама по себе не секрет, но пары
+    чужого преподавателя в выборку не попадают. Именно этот путь и давал
+    видимую утечку - страница строила таблицу по любой названной группе.
+    """
+    owner = auth_client(client, teacher_account["login"], teacher_account["password"])
+    lesson_id, _, group = _foreign_lesson(owner)
+    day = str(date.today() + timedelta(days=2))
+
+    body = client.get(
+        "/api/v1/attendance/report",
+        params={"group_number": group, "date_from": day, "date_to": day},
+    ).json()
+    assert body["total_lessons"] == 0, body
+    assert body["rows"] == [], body
+
+    # владелец ту же выборку видит целиком
+    mine = owner.get(
+        "/api/v1/attendance/report",
+        params={"group_number": group, "date_from": day, "date_to": day},
+    ).json()
+    assert mine["total_lessons"] == 1, mine
+
+
+def test_foreign_pair_cannot_be_closed(client: httpx.Client, teacher_account: dict) -> None:
+    """Чужую пару нельзя закрыть: close пишет строки ABSENT в чужой журнал.
+
+    Это запись, а не чтение, и до проверки владелца она проходила (200).
+    """
+    owner = auth_client(client, teacher_account["login"], teacher_account["password"])
+    lesson_id, _, _ = _foreign_lesson(owner)
+
+    r = client.post(f"/api/v1/attendance/lessons/{lesson_id}/close")
+    assert r.status_code == 404, (r.status_code, r.text[:200])
+
+    # закрытия не произошло: у владельца пара всё ещё открыта
+    lessons = owner.get(
+        "/api/v1/lessons/mine",
+        params={"date_from": str(date.today()), "date_to": str(date.today() + timedelta(days=5))},
+    ).json()["items"]
+    target = next(l for l in lessons if l["id"] == lesson_id)
+    assert target["closed_at"] is None, target
+
+
+def test_foreign_record_cannot_be_edited_or_created(
+    client: httpx.Client, teacher_account: dict
+) -> None:
+    """Чужую отметку нельзя ни править, ни создать в чужой паре.
+
+    PATCH по record_id особенно коварен: идентификатор записи сам по себе ничему
+    не принадлежит, и без проверки по цепочке record -> lesson -> discipline ->
+    teacher любой мог переписать любой журнал.
+    """
+    owner = auth_client(client, teacher_account["login"], teacher_account["password"])
+    lesson_id, _, group = _foreign_lesson(owner)
+    day = str(date.today() + timedelta(days=2))
+
+    # владелец закрывает пару - появляется запись ABSENT
+    assert owner.post(f"/api/v1/attendance/lessons/{lesson_id}/close").status_code == 200
+    rec = owner.get("/api/v1/attendance/journal", params={"lesson_id": lesson_id}).json()
+    record_id = rec["entries"][0]["id"]
+    student_id = rec["entries"][0]["student_id"]
+
+    patched = client.patch(
+        f"/api/v1/attendance/records/{record_id}",
+        json={"status": "PRESENT", "entry_time": f"{day}T09:00:00+00:00"},
+    )
+    assert patched.status_code == 404, (patched.status_code, patched.text[:200])
+
+    created = client.post(
+        "/api/v1/attendance/records",
+        json={"lesson_id": lesson_id, "student_id": student_id, "status": "LATE",
+              "entry_time": f"{day}T09:00:00+00:00"},
+    )
+    assert created.status_code == 404, (created.status_code, created.text[:200])
+
+    # запись не изменилась
+    after = owner.get("/api/v1/attendance/journal", params={"lesson_id": lesson_id}).json()
+    cell = next(e for e in after["entries"] if e["id"] == record_id)
+    assert cell["status"] == "ABSENT", cell
+    assert cell["is_manually_edited"] is False, cell
+
+
+def test_foreign_unknown_events_are_invisible(
+    client: httpx.Client, teacher_account: dict
+) -> None:
+    """Журнал пропусков чужой пары не виден ни списком, ни счётчиком.
+
+    Пропуски содержат кадры и метрики - утечка здесь не «цифра», а биометрия
+    чужой аудитории.
+    """
+    owner = auth_client(client, teacher_account["login"], teacher_account["password"])
+    lesson_id, _, _ = _foreign_lesson(owner)
+
+    key = make_frame_key(lesson_id)
+    posted = owner.post(
+        "/api/v1/attendance/unknown-events",
+        json={"lesson_id": lesson_id, "captured_at": f"{date.today() + timedelta(days=2)}T09:00:00",
+              "frame_object_key": key, "reason": "no_match"},
+    )
+    assert posted.status_code == 201, posted.text
+
+    listing = client.get("/api/v1/attendance/unknown-events", params={"lesson_id": lesson_id}).json()
+    assert listing["total"] == 0, listing
+
+    stats = client.get("/api/v1/attendance/unknown-events/stats", params={"lesson_id": lesson_id}).json()
+    assert stats["total"] == 0, stats
+
+    # владелец свои видит
+    assert owner.get("/api/v1/attendance/unknown-events",
+                     params={"lesson_id": lesson_id}).json()["total"] == 1
+
+
+def test_journal_helpers_use_own_teacher(client: httpx.Client) -> None:
+    """Хелпер make_lesson_group создаёт пару текущего преподавателя.
+
+    До проверки владелца тесты брали «первую пару из базы» - это работало, но
+    молча зависело от того, чья Discipline попадёт первой в ORDER BY. Сейчас
+    такой подход дал бы 404 в половине прогонов; тест фиксирует, что хелпер
+    возвращает пару, доступную тому же клиенту.
+    """
+    lesson = make_lesson_group(client)
+
+    assert client.get("/api/v1/attendance/journal",
+                      params={"lesson_id": lesson["id"]}).status_code == 200
+    listed = client.get(
+        "/api/v1/lessons/mine",
+        params={"date_from": lesson["lesson_date"], "date_to": lesson["lesson_date"]},
+    ).json()["items"]
+    assert lesson["id"] in {l["id"] for l in listed}, [l["id"] for l in listed][:10]

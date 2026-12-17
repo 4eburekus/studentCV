@@ -26,7 +26,11 @@ from sqlalchemy.ext.asyncio import AsyncSession
 
 from app.core.config import get_settings
 from app.services import storage
-from app.services.lessons import LessonNotFound, get_lesson
+from app.services.lessons import (
+    LessonNotFound,
+    get_lesson,
+    get_lesson_for_teacher,
+)
 from app.services.students import (
     InvalidGroupNumber,
     StudentNotFound,
@@ -331,6 +335,7 @@ async def close_lesson(
     session: AsyncSession,
     lesson_id: int,
     *,
+    teacher_id: int,
     now: datetime | None = None,
 ) -> ClosureReport:
     """Завершение пары: всем активным студентам группы без строки - ABSENT.
@@ -347,8 +352,12 @@ async def close_lesson(
     Поэтому случайное раннее нажатие кнопки лечится само - студент, помеченный
     ABSENT, а потом замеченный камерой, перезапишет свою строку на PRESENT/LATE
     (для этого в upsert нужна ветка entry_time IS NULL, см. register).
+
+    teacher_id обязателен: без него кнопка закрывала бы чужую пару. Планировщик
+    вызывает функцию с учителем пары (см. close_overdue_lessons) - он не
+    «пользователь» и проверять ему нечего.
     """
-    lesson = await get_lesson(session, lesson_id)
+    lesson = await get_lesson_for_teacher(session, lesson_id, teacher_id)
     closed_at = now or datetime.now(timezone.utc)
 
     missing_ids = (
@@ -443,24 +452,27 @@ async def close_overdue_lessons(
     """
     now = now or datetime.now(timezone.utc)
 
+    # teacher_id достаётся из дисциплины пары: close_lesson требует его как
+    # проверку владельца, но планировщик - не пользователь, и проверять ему
+    # нечего. Это проводка данных, а не авторизация.
     candidates = (
         (
             await session.execute(
-                select(Lesson)
+                select(Lesson, Discipline.teacher_id)
+                .join(Discipline, Discipline.id == Lesson.discipline_id)
                 .where(Lesson.closed_at.is_(None))
                 .where(Lesson.lesson_date <= now.date())
                 .order_by(Lesson.lesson_date, Lesson.start_time, Lesson.id)
             )
         )
-        .scalars()
         .all()
     )
 
     closed = 0
-    for lesson in candidates:
+    for lesson, owner_id in candidates:
         if lesson_bounds(lesson, tz=now.tzinfo, end=True) > now:
             continue
-        await close_lesson(session, lesson.id, now=now)
+        await close_lesson(session, lesson.id, teacher_id=owner_id, now=now)
         closed += 1
     return closed
 
@@ -570,6 +582,7 @@ async def update_record(
     *,
     status: AttendanceStatus,
     entry_time: datetime | None,
+    teacher_id: int,
 ) -> tuple[AttendanceRecord, int | None, datetime]:
     """Ручная правка записи (требование №7).
 
@@ -593,15 +606,16 @@ async def update_record(
        относится к записи, и оставлять его - способ показать преподавателю
        «вот подтверждение», которого он сам же и отверг.
 
-    4. Запрет на изменение чужих пар здесь НЕ проверяется: сервер пока не
-       знает, кто такой current_teacher по-настоящему. Это ровно то, что
-       откроется вместе с реальным входом.
+    4. Право на эту пару проверяется здесь же (часть требования №11): запись
+       принадлежит паре, пара - дисциплине, дисциплина - преподавателю. Чужая
+       запись отдаётся как RecordNotFound - тем же кодом, что и несуществующая,
+       чтобы PATCH не стал перебором идентификаторов чужих журналов.
     """
     record = await _load_record_for_edit(session, record_id=record_id)
     if record is None:
         raise RecordNotFound(record_id)
 
-    lesson = await session.get(Lesson, record.lesson_id)
+    lesson = await get_lesson_for_teacher(session, record.lesson_id, teacher_id)
     entry_time, delay = normalize_manual_entry(lesson, status, entry_time)
     edited_at = datetime.now(timezone.utc)
 
@@ -624,6 +638,7 @@ async def set_manual_record(
     *,
     status: AttendanceStatus,
     entry_time: datetime | None,
+    teacher_id: int,
 ) -> tuple[AttendanceRecord, int | None, datetime]:
     """Поставить отметку вручную: создать или перезаписать (требование №7).
 
@@ -638,10 +653,11 @@ async def set_manual_record(
 
     Отметку можно поставить и на закрытую пару: спорные ситуации чаще всего
     возникают именно после закрытия.
+
+    teacher_id проверяет владелца пары: без него POST создавал отметку в
+    чужом журнале по одному только lesson_id.
     """
-    lesson = await session.get(Lesson, lesson_id)
-    if lesson is None:
-        raise LessonNotFound(lesson_id)
+    lesson = await get_lesson_for_teacher(session, lesson_id, teacher_id)
 
     # get_student бросает StudentNotFound - тот же класс и тот же текст, что
     # и в приёмнике событий; своя проверка через session.get() дала бы
@@ -754,6 +770,7 @@ async def register_unknown(
 async def list_unknown(
     session: AsyncSession,
     *,
+    teacher_id: int,
     lesson_id: int | None = None,
     reason: str | None = None,
     offset: int = 0,
@@ -763,15 +780,34 @@ async def list_unknown(
 
     Без этого списка метрика точности остаётся unverifiable: AC требует
     пометку о нераспознанном кадре, и эта пометка должна быть где-то видна.
+
+    Ограничено владелцем по той же причине, что и журнал: пропуск относится к
+    конкретной паре, а без фильтра по преподавателю список показывал бы чужие
+    кадры и их метрики.
     """
+    # base и count_stmt начинаются с одинакового JOIN и одинакового условия по
+    # владелцу: total и страницы должны считать один и тот же набор, иначе
+    # пагинация расходится с итогом (тот же класс ошибки, что с COUNT в
+    # list_lessons).
+    base = (
+        select(UnknownDetection)
+        .join(Lesson, Lesson.id == UnknownDetection.lesson_id)
+        .join(Discipline, Discipline.id == Lesson.discipline_id)
+        .where(Discipline.teacher_id == teacher_id)
+    )
+    count_stmt = (
+        select(func.count())
+        .select_from(UnknownDetection)
+        .join(Lesson, Lesson.id == UnknownDetection.lesson_id)
+        .join(Discipline, Discipline.id == Lesson.discipline_id)
+        .where(Discipline.teacher_id == teacher_id)
+    )
+
     conditions = []
     if lesson_id is not None:
         conditions.append(UnknownDetection.lesson_id == lesson_id)
     if reason is not None:
         conditions.append(UnknownDetection.reason == reason)
-
-    base = select(UnknownDetection)
-    count_stmt = select(func.count()).select_from(UnknownDetection)
     for condition in conditions:
         base = base.where(condition)
         count_stmt = count_stmt.where(condition)
@@ -787,15 +823,21 @@ async def list_unknown(
 
 
 async def unknown_stats(
-    session: AsyncSession, *, lesson_id: int | None = None
+    session: AsyncSession, *, teacher_id: int, lesson_id: int | None = None
 ) -> dict[str, int]:
     """Пропуски по причинам одной выдачей - для экрана метрик, а не списка.
 
     Считается запросом, а не на фронте: страница точности не должна тянуть
     все кадры, чтобы показать четыре числа.
+
+    Владелец так же обязателен, как в списке: иначе счётчик чужих пропусков
+    утёк бы наружу одним числом.
     """
     stmt = (
         select(UnknownDetection.reason, func.count())
+        .join(Lesson, Lesson.id == UnknownDetection.lesson_id)
+        .join(Discipline, Discipline.id == Lesson.discipline_id)
+        .where(Discipline.teacher_id == teacher_id)
         .group_by(UnknownDetection.reason)
     )
     if lesson_id is not None:
@@ -835,6 +877,7 @@ async def report_for_group(
     group_number: str,
     date_from: date,
     date_to: date,
+    teacher_id: int,
     discipline_id: int | None = None,
 ) -> tuple[list[tuple[Lesson, str | None]], list[tuple[Student, dict[int, AttendanceRecord]]]]:
     """Отчёт «пары × студенты» за период - двумя запросами, не шестьюдесятью.
@@ -856,6 +899,10 @@ async def report_for_group(
          эндпоинт и появился: обход по /journal стоит один запрос на пару,
          семестр = 60+ запросов, и параллельность их не ускоряет (uvicorn один,
          запросы сериализуются на БД - замерено).
+
+    teacher_id ограничивает выборку владелцем (часть требования №11): без него
+    группа была единственным фильтром, и журнал любой группы видел любой
+    вошедший преподаватель.
     """
     validate_group_number(group_number)
 
@@ -863,6 +910,8 @@ async def report_for_group(
         Lesson.group_number == group_number,
         Lesson.lesson_date >= date_from,
         Lesson.lesson_date <= date_to,
+        # Владелица пары - дисциплина, поэтому фильтр ложится на неё же JOIN.
+        Discipline.teacher_id == teacher_id,
     ]
     if discipline_id is not None:
         conditions.append(Lesson.discipline_id == discipline_id)
@@ -910,7 +959,7 @@ async def report_for_group(
 
 
 async def journal_for_lesson(
-    session: AsyncSession, lesson_id: int
+    session: AsyncSession, lesson_id: int, *, teacher_id: int
 ) -> tuple[Lesson, str, list[tuple[AttendanceRecord, Student]]]:
     """Журнал пары одним запросом: пара, дисциплина, записи со студентами.
 
@@ -920,8 +969,13 @@ async def journal_for_lesson(
     Состав журнала - записи пары. До того как ABSENT стал записью, «записи
     нет» означало «не пришёл»; теперь отсутствие студента выражено строкой,
     и журнал показывает группу целиком, только если пара закрыта.
+
+    teacher_id обязателен: /journal принимает произвольный lesson_id, и без
+    проверки владелца один преподаватель читал бы журнал чужой пары (404 на
+    чужую пару - тот же код, что и на несуществующую, чтобы эндпоинт не стал
+    счётчиком чужих журналов).
     """
-    lesson = await get_lesson(session, lesson_id)
+    lesson = await get_lesson_for_teacher(session, lesson_id, teacher_id)
 
     discipline_name = (
         await session.execute(
