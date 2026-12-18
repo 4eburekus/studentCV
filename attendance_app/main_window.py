@@ -153,7 +153,6 @@ class MainWindow(QMainWindow):
         menu.addAction("Скачать шаблон csv…", lambda: self.students._on_template())
         menu.addSeparator()
         menu.addAction("Выгрузить журнал…", self.export_journal)
-        menu.addAction("Выгрузить время прибытия…", self.export_arrivals)
         menu.addSeparator()
         menu.addAction("Обновить эталоны из папки", self.load_references)
         menu.addSeparator()
@@ -182,8 +181,8 @@ class MainWindow(QMainWindow):
             "отметки. Флажок «Распознавание включено» выключает узнавание, не\n"
             "выключая камеру: лица видны, но журнал не меняется.\n\n"
             "Студенты — импорт csv/xls/xlsx и состояние эталонов.\n\n"
-            "Файл → Выгрузить журнал — xlsx, csv или pdf по открытому журналу;\n"
-            "время прибытия — одним файлом по всем журналам.",
+            "Файл → Выгрузить журнал — xlsx, csv или pdf по открытому журналу,\n"
+            "время прибытия входит в отметки.",
         )
 
     # ------------------------------------------------------------------ #
@@ -452,57 +451,6 @@ class MainWindow(QMainWindow):
 
         if answer == QMessageBox.StandardButton.Yes:
             self._open_in_explorer(report["path"].parent)
-
-    def export_arrivals(self) -> None:
-        """Плоская таблица «время прибытия» — требование выгрузки по приходу.
-
-        По умолчанию выгружает все журналы с отметками: отчёт по приходу обычно
-        сдают сразу по всем дисциплинам, а не файлом на каждую.
-        """
-
-        path, _ = QFileDialog.getSaveFileName(
-            self,
-            "Выгрузить время прибытия",
-            str(config.EXPORT_DIR / f"arrivals_{date.today():%Y-%m-%d}.csv"),
-            "CSV (*.csv);;Excel (*.xlsx);;PDF (*.pdf)",
-        )
-
-        if not path:
-            return
-
-        answer = QMessageBox.question(
-            self,
-            "Объём выгрузки",
-            "Выгрузить только открытый журнал или все журналы сразу?",
-            QMessageBox.StandardButton.Yes | QMessageBox.StandardButton.No
-            | QMessageBox.StandardButton.Cancel,
-        )
-
-        if answer == QMessageBox.StandardButton.Cancel:
-            return
-
-        journal_id = (
-            self.journal.journal_id
-            if answer == QMessageBox.StandardButton.Yes
-            else None
-        )
-
-        header, rows = import_export.arrival_report(self.db, journal_id=journal_id)
-
-        if not rows:
-            QMessageBox.information(self, "Выгрузка", "Нет ни одной отметки за период.")
-            return
-
-        path = Path(path)
-
-        if path.suffix == ".csv":
-            import_export.export_csv(path, header, rows)
-        elif path.suffix == ".pdf":
-            import_export.export_pdf(path, "Время прибытия на занятие", header, rows)
-        else:
-            import_export.export_xlsx(path, header, rows)
-
-        self.set_status(f"Выгружено: {path} ({len(rows)} записей)")
 
     @staticmethod
     def _open_in_explorer(folder: Path) -> None:

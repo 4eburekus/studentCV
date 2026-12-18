@@ -4,9 +4,6 @@
 ни один тест здесь не показывает окно и не ждёт человека.
 """
 
-from datetime import date
-
-import pytest
 from PySide6.QtWidgets import QMessageBox
 
 from attendance_app import config
@@ -68,7 +65,7 @@ def test_file_menu_items(window):
 
     assert "Импорт студентов…" in texts
     assert "Выгрузить журнал…" in texts
-    assert "Выгрузить время прибытия…" in texts
+    assert "Выгрузить время прибытия…" not in texts
     assert "Обновить эталоны из папки" in texts
     assert "Выход" in texts
 
@@ -152,50 +149,6 @@ def test_export_cancelled_writes_nothing(window, seeded, pickers, isolated_paths
     qapp.processEvents()
 
     assert list(isolated_paths["exports"].glob("*")) == []
-
-
-def test_export_arrivals_all_journals(window, seeded, pickers, dialogs, isolated_paths, qapp):
-    window.db.mark(
-        seeded["other_journal_id"],
-        seeded["ids"]["Иванов Иван Иванович"],
-        date.today(),
-        config.STATUS_PRESENT,
-        "10:20:00",
-    )
-
-    target = isolated_paths["exports"] / "arrivals.csv"
-    pickers.save_path = str(target)
-    dialogs.answer = QMessageBox.StandardButton.No  # все журналы
-
-    window.export_arrivals()
-    qapp.processEvents()
-
-    assert target.is_file()
-    text = target.read_text(encoding="utf-8-sig")
-    assert "Математический анализ" in text and "Физика" in text, text[:300]
-
-
-def test_export_arrivals_single_journal(window, seeded, pickers, dialogs, isolated_paths, qapp):
-    target = isolated_paths["exports"] / "one.csv"
-    pickers.save_path = str(target)
-    dialogs.answer = QMessageBox.StandardButton.Yes  # только открытый
-
-    window.export_arrivals()
-    qapp.processEvents()
-
-    text = target.read_text(encoding="utf-8-sig")
-    assert "Математический анализ" in text
-    assert "Физика" not in text, text[:300]
-
-
-def test_export_arrivals_cancelled(window, seeded, pickers, dialogs, isolated_paths, qapp):
-    pickers.save_path = str(isolated_paths["exports"] / "never.csv")
-    dialogs.answer = QMessageBox.StandardButton.Cancel
-
-    window.export_arrivals()
-    qapp.processEvents()
-
-    assert not (isolated_paths["exports"] / "never.csv").exists()
 
 
 def test_export_reports_failure(window, seeded, pickers, dialogs, isolated_paths, qapp, monkeypatch):
