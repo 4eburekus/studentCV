@@ -412,7 +412,7 @@ class MainWindow(QMainWindow):
             self,
             f"Выгрузить журнал: {self.db.journal_title(row)}",
             str(config.EXPORT_DIR / f"{stem}_{date.today():%Y-%m-%d}.xlsx"),
-            "Excel (*.xlsx);;CSV (*.csv);;PDF (*.pdf);;Старый Excel (*.xls)",
+            "Excel (*.xlsx);;CSV (*.csv);;PDF (*.pdf)",
         )
 
         if not path:
@@ -423,7 +423,6 @@ class MainWindow(QMainWindow):
                 "CSV (*.csv)": ".csv",
                 "PDF (*.pdf)": ".pdf",
                 "Excel (*.xlsx)": ".xlsx",
-                "Старый Excel (*.xls)": ".xls",
             }.get(chosen, ".xlsx")
 
         try:
