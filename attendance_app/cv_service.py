@@ -39,14 +39,51 @@ class FrameResult:
     faces: int
 
 
-# Порядок перебора бэкендов. DirectShow первым: он даёт индексы, которыми Windows
-# нумерует камеры в приложениях, и промах по несуществующему индексу стоит ~0 мс.
-# MSMF и ANY догоняют устройства, которые DirectShow не видит.
+# Порядок перебора бэкендов. MediaFoundation первым: DirectShow договаривается с
+# многими веб-камерами о несжатом YUY2, и на 720p такая камера упирается в
+# пропускную способность USB — на живом железе это дало 10 fps вместо 29 при том же
+# разрешении. MSMF отдаёт тот же индекс в сжатом формате и полную частоту.
+#
+# Номера индексов у MSMF и DirectShow совпадают (сверяли кадры одного индекса двумя
+# бэкендами: корреляция 0.99 против 0.12 у разных камер), поэтому перестановка
+# устройства не путает.
+#
+# DirectShow остаётся вторым: он догоняет устройства, которые MSMF не видит.
 CAMERA_BACKENDS = (
-    ("DirectShow", "CAP_DSHOW"),
     ("MSMF", "CAP_MSMF"),
+    ("DirectShow", "CAP_DSHOW"),
     ("авто", "CAP_ANY"),
 )
+
+# Чем опрашивать индексы при поиске камер. Ветки «авто» здесь намеренно нет:
+# CAP_ANY перебирает бэкенды внутри OpenCV, и по несуществующему индексу FFmpeg
+# печатает предупреждение в обход cv2.setLogLevel (проверено). Для самого открытия
+# камеры «авто» остаётся запасным вариантом в CAMERA_BACKENDS.
+CAMERA_SCAN_BACKENDS = CAMERA_BACKENDS[:2]
+
+
+def _silence_videoio_logs() -> None:
+    """Гасит предупреждения OpenCV при опросе камер.
+
+    Промах по индексу — штатная ситуация (камеры перебираются пробным открытием),
+    но DSHOW/MSMF и obsensor пишут об этом в консоль на каждую попытку. Вызывается
+    при импорте модуля: все открытия камеры идут отсюда, а порядок важен — уровень
+    надо поставить до первого VideoCapture.
+    """
+
+    logging = getattr(cv2, "utils", None)
+    logging = getattr(logging, "logging", None)
+
+    if logging is None:  # сборка OpenCV без модуля логирования
+        return
+
+    try:
+        logging.setLogLevel(logging.LOG_LEVEL_SILENT)
+    except Exception:  # noqa: BLE001 — логирование не должно ронять приложение
+        pass
+
+
+_silence_videoio_logs()
 
 
 def _backend(name: str):
@@ -55,14 +92,16 @@ def _backend(name: str):
     return getattr(cv2, name, None)
 
 
-def open_camera(index: int) -> tuple[object, str] | tuple[None, None]:
+def open_camera(
+    index: int, backends: tuple = CAMERA_BACKENDS
+) -> tuple[object, str] | tuple[None, None]:
     """Открывает камеру, перебирая бэкенды. Возвращает (capture, имя бэкенда).
 
     Один бэкенд умеет проваливаться на устройстве, которое другой открывает без
     вопросов, поэтому «камеры нет» мы говорим только после полного перебора.
     """
 
-    for label, constant in CAMERA_BACKENDS:
+    for label, constant in backends:
         backend = _backend(constant)
 
         try:
@@ -101,9 +140,14 @@ def probe_camera(index: int) -> CameraInfo | None:
     isOpened() сам по себе врёт — устройство может открыться и не отдать ни
     одного кадра, если его уже держит другое приложение. Размер берём из кадра,
     а не из CAP_PROP: свойства у виртуальных камер (iVCam) отдают чужие значения.
+
+    Опрос идёт только явными бэкендами (CAMERA_SCAN_BACKENDS): «авто» по пустому
+    индексу поднимает FFmpeg и печатает предупреждение, которое не глушится
+    cv2.setLogLevel, а толку от него при поиске нет — список камер всё равно
+    составляется по открытому кадру.
     """
 
-    camera, _ = open_camera(index)
+    camera, _ = open_camera(index, CAMERA_SCAN_BACKENDS)
 
     if camera is None:
         return None
