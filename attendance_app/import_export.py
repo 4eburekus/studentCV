@@ -8,6 +8,7 @@
 from __future__ import annotations
 
 import csv
+import math
 import re
 from dataclasses import dataclass
 from datetime import date
@@ -22,6 +23,21 @@ NAME_COLUMNS = ("фио", "фамилия", "студент", "name", "full_name
 GROUP_COLUMNS = ("групп", "группа", "group")
 
 DATE_RE = re.compile(r"^\d{4}-\d{2}-\d{2}$")
+
+# Разрешение PDF и честная высота строки.
+#
+# Qt в этой сборке для Segoe UI сообщает descent=0, а height() равен em — и на
+# QPdfWriter, и на растровом устройстве. Реальный вынос букв под базовую линию
+# («урдщ», «gjp») при этом никуда не девается: строка высотой 20 при шрифте 8pt
+# (ascent 23) ставит базовую линию ниже нижней границы ячейки, текст залезает в
+# соседнюю строку, а разделительная линия рисуется уже поверх него и режет низ букв.
+#
+# Правильные доли берутся из таблиц шрифта: hhea /Ascent 2210 и /Descent -514 при
+# unitsPerEm 2048. Это те же числа, что Qt сам пишет в FontDescriptor готового PDF
+# (/Ascent 1079.1, /Descent -250.98 в пересчёте на 1000), поэтому на них можно
+# полагаться, а QFontMetrics для высоты строки не годится вовсе.
+PDF_RESOLUTION = 203
+FONT_DESCENT_EM = 514 / 2048  # 0.251 em — вынос букв под базовую линию
 
 
 # Символы, запрещённые в именах файлов Windows.
@@ -388,6 +404,24 @@ def _elide(painter, text: str, width: float) -> str:
     return metrics.elidedText(text, Qt.TextElideMode.ElideRight, int(width))
 
 
+def _line_rect_height(metrics, em: float) -> int:
+    """Высота строки, в которую текст помещается целиком.
+
+    Qt ставит базовую линию на (H - height) / 2 + ascent от верха ячейки, а ниже
+    неё остаётся реальный вынос букв. Решая (H - height)/2 + ascent + descent <= H,
+    получаем H >= 2 * (ascent + descent) - height.
+
+    Нужно именно это, а не «чуть больше шрифта»: при меньшей высоте ink выходит за
+    нижнюю границу строки, и разделительная линия, которую рисуют после текста,
+    перечёркивает низ букв.
+
+    Если Qt когда-нибудь начнёт врать меньше (descent станет честным), формула
+    сама сойдётся к обычной линии-боксу шрифта.
+    """
+
+    return math.ceil(2 * (metrics.ascent() + FONT_DESCENT_EM * em) - metrics.height())
+
+
 def export_pdf(path: Path, title: str, header: list[str], rows: list[list[str]]) -> None:
     """PDF рисует Qt: системные шрифты дают кириллицу без отдельного пакета."""
 
@@ -395,6 +429,7 @@ def export_pdf(path: Path, title: str, header: list[str], rows: list[list[str]])
     from PySide6.QtGui import (
         QColor,
         QFont,
+        QFontMetrics,
         QPainter,
         QPageLayout,
         QPageSize,
@@ -405,7 +440,7 @@ def export_pdf(path: Path, title: str, header: list[str], rows: list[list[str]])
     writer = QPdfWriter(str(path))
     writer.setPageSize(QPageSize(QPageSize.PageSizeId.A4))
     writer.setPageOrientation(QPageLayout.Orientation.Landscape)
-    writer.setResolution(203)
+    writer.setResolution(PDF_RESOLUTION)
     writer.setTitle(title)
 
     painter = QPainter(writer)
@@ -414,11 +449,18 @@ def export_pdf(path: Path, title: str, header: list[str], rows: list[list[str]])
     width = painter.viewport().width()
     height = painter.viewport().height()
     margin = 18
-    row_height = 20
 
     body = QFont("Segoe UI", 8)
     bold = QFont("Segoe UI", 8, QFont.Weight.Bold)
     title_font = QFont("Segoe UI", 12, QFont.Weight.Bold)
+
+    # Высота строки считается от шрифта, а не задана «на глаз»: если ink не влезает
+    # в ячейку, низ букв перечёркивает разделительная линия (см. _line_rect_height).
+    painter.setFont(body)
+    row_height = _line_rect_height(QFontMetrics(painter.font()), 8 * PDF_RESOLUTION / 72)
+
+    painter.setFont(title_font)
+    title_height = _line_rect_height(QFontMetrics(painter.font()), 12 * PDF_RESOLUTION / 72)
 
     # Ширины считаются по содержимому, а не «две широкие + остальные узкие»:
     # журнал (группа, ФИО, N дат) и отчёт прибытий (7 текстовых колонок)
@@ -467,8 +509,8 @@ def export_pdf(path: Path, title: str, header: list[str], rows: list[list[str]])
 
         y = margin
         painter.setFont(title_font)
-        painter.drawText(QRectF(margin, y, available, 26), left, title + suffix)
-        y += 34
+        painter.drawText(QRectF(margin, y, available, title_height), left, title + suffix)
+        y += title_height + 8
 
         y = draw_header(y, indexes)
 
